@@ -1,0 +1,20 @@
+{
+	"folders": [
+		{
+			"path": "Ellam"
+		},
+		{
+			"path": "Android"
+		},
+		{
+			"path": "IOS"
+		},
+		{
+			"path": "EllamAPI"
+		},
+		{
+			"path": "Documentation"
+		}
+	],
+	"settings": {}
+}

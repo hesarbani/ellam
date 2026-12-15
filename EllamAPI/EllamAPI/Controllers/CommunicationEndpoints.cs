@@ -1,0 +1,107 @@
+using System.Security.Claims;
+using Domain;
+using Infrastrcuture;
+using Microsoft.EntityFrameworkCore;
+
+namespace EllamAPI;
+
+public sealed record ChannelInput(string? Name, string? Type, string? Direction, string? Status, string? Notes, int? Revision);
+public sealed record MessageInput(Guid? ChannelId, Guid? ContactId, string? Direction, string? Status, string? Subject, string? Content, string? Sender, int? Revision);
+public sealed record ReceiptInput(string? Status, string? Details);
+
+public static class CommunicationEndpoints
+{
+    private static readonly string[] ChannelTypes = ["WebForm", "Email", "Sms", "Phone", "Manual", "Messaging"];
+    private static readonly string[] Directions = ["Inbound", "Outbound", "Both"];
+    private static readonly string[] ChannelStatuses = ["Disconnected", "Configured", "Active", "Disabled"];
+    private static readonly string[] MessageStatuses = ["Unread", "Read", "Draft", "Sent", "Failed", "Closed"];
+    private static readonly string[] MessageDirections = ["Inbound", "Outbound"];
+
+    public static void MapCommunicationEndpoints(this WebApplication app)
+    {
+        var api = app.MapGroup("/api/v1/communications").RequireAuthorization();
+        var staff = new[] { AppRoles.Owner, AppRoles.Admin, AppRoles.Sales, AppRoles.Auditor };
+        var editors = new[] { AppRoles.Owner, AppRoles.Admin, AppRoles.Sales };
+        var admins = new[] { AppRoles.Owner, AppRoles.Admin };
+
+        api.MapGet("/channels", async (EllamDbContext db, CancellationToken ct) => Results.Ok(await db.CommunicationChannels.AsNoTracking().OrderBy(x => x.Name).Select(x => new { x.Id, x.Name, x.Type, x.Direction, x.Status, x.Notes, x.Revision, x.CreatedAt, x.UpdatedAt }).ToListAsync(ct)))
+            .RequireAuthorization(p => p.RequireRole(staff));
+        api.MapPost("/channels", async (ChannelInput input, ClaimsPrincipal principal, EllamDbContext db, CancellationToken ct) =>
+        {
+            if (!ValidChannel(input, creating: true)) return Results.BadRequest(new { error = "نام، نوع، جهت یا وضعیت کانال معتبر نیست؛ کانال‌های بیرونی تا اتصال واقعی غیرفعال می‌مانند." });
+            var name = input.Name!.Trim();
+            if (await db.CommunicationChannels.AnyAsync(x => x.Name == name, ct)) return Results.Conflict(new { error = "کانالی با این نام وجود دارد." });
+            var actor = Actor(principal); if (actor is null) return Results.Unauthorized();
+            var row = new CommunicationChannel { Name = name, Type = input.Type!, Direction = input.Direction!, Status = input.Status == "Active" && input.Type != "WebForm" && input.Type != "Manual" ? "Configured" : input.Status!, Notes = input.Notes?.Trim() ?? "" };
+            db.CommunicationChannels.Add(row); db.CommunicationChannelEvents.Add(new CommunicationChannelEvent { ChannelId = row.Id, Action = "Created", ActorId = actor });
+            await db.SaveChangesAsync(ct); return Results.Created($"/api/v1/communications/channels/{row.Id}", row);
+        }).RequireAuthorization(p => p.RequireRole(admins));
+        api.MapPut("/channels/{id:guid}", async (Guid id, ChannelInput input, ClaimsPrincipal principal, EllamDbContext db, CancellationToken ct) =>
+        {
+            if (!ValidChannel(input, creating: false) || input.Revision is null or < 1) return Results.BadRequest(new { error = "اطلاعات یا نسخه کانال معتبر نیست." });
+            var row = await db.CommunicationChannels.SingleOrDefaultAsync(x => x.Id == id, ct); if (row is null) return Results.NotFound();
+            if (row.Revision != input.Revision) return Results.Conflict(new { error = "کانال هم‌زمان تغییر کرده است؛ فهرست را تازه کنید." });
+            if (await db.CommunicationChannels.AnyAsync(x => x.Id != id && x.Name == input.Name!.Trim(), ct)) return Results.Conflict(new { error = "کانالی با این نام وجود دارد." });
+            var actor = Actor(principal); if (actor is null) return Results.Unauthorized();
+            row.Name = input.Name!.Trim(); row.Type = input.Type!; row.Direction = input.Direction!;
+            row.Status = input.Status == "Active" && input.Type != "WebForm" && input.Type != "Manual" ? "Configured" : input.Status!;
+            row.Notes = input.Notes?.Trim() ?? ""; row.Revision++; row.UpdatedAt = DateTimeOffset.UtcNow;
+            db.CommunicationChannelEvents.Add(new CommunicationChannelEvent { ChannelId = row.Id, Action = "Updated", ActorId = actor });
+            try { await db.SaveChangesAsync(ct); } catch (DbUpdateConcurrencyException) { return Results.Conflict(new { error = "کانال هم‌زمان تغییر کرده است." }); }
+            return Results.Ok(row);
+        }).RequireAuthorization(p => p.RequireRole(admins));
+
+        api.MapGet("/messages", async (string? box, int? page, int? pageSize, EllamDbContext db, CancellationToken ct) =>
+        {
+            var current = page ?? 1; var size = pageSize ?? 30;
+            if (current is < 1 or > 1000000 || size is < 1 or > 100) return Results.BadRequest(new { error = "صفحه‌بندی معتبر نیست." });
+            var query = db.CommunicationMessages.AsNoTracking();
+            if (box == "inbox") query = query.Where(x => x.Direction == "Inbound");
+            else if (box == "drafts") query = query.Where(x => x.Status == "Draft");
+            else if (box == "outbox") query = query.Where(x => x.Direction == "Outbound" && x.Status != "Draft");
+            else if (!string.IsNullOrEmpty(box) && box != "all") return Results.BadRequest(new { error = "صندوق پیام معتبر نیست." });
+            var total = await query.CountAsync(ct);
+            var items = await query.OrderByDescending(x => x.UpdatedAt).ThenBy(x => x.Id).Skip((current - 1) * size).Take(size)
+                .Select(x => new { x.Id, x.ChannelId, channelName = x.ChannelId == null ? null : db.CommunicationChannels.Where(c => c.Id == x.ChannelId).Select(c => c.Name).FirstOrDefault(), x.ContactId, contactName = x.ContactId == null ? null : db.Contacts.Where(c => c.Id == x.ContactId).Select(c => c.Name).FirstOrDefault(), x.Direction, x.Status, x.Subject, x.Content, x.Sender, x.CreatedBy, x.CreatedAt, x.UpdatedAt, x.Revision }).ToListAsync(ct);
+            return Results.Ok(new { items, total, page = current, pageSize = size });
+        }).RequireAuthorization(p => p.RequireRole(staff));
+        api.MapPost("/messages", async (MessageInput input, ClaimsPrincipal principal, EllamDbContext db, CancellationToken ct) =>
+        {
+            if (!ValidMessage(input, creating: true)) return Results.BadRequest(new { error = "عنوان، متن، جهت یا وضعیت پیام معتبر نیست." });
+            if (!await ValidReferences(input, db, ct)) return Results.BadRequest(new { error = "کانال یا مخاطب انتخاب‌شده وجود ندارد." });
+            var actor = Actor(principal); if (actor is null) return Results.Unauthorized();
+            var row = CreateMessage(input, actor); db.CommunicationMessages.Add(row);
+            if (row.Status == "Sent") db.CommunicationReceipts.Add(new CommunicationReceipt { MessageId = row.Id, Kind = "Manual", Status = "ManuallyMarkedSent", Details = "ثبت دستی؛ تحویل ارائه‌دهنده تأیید نشده است.", ActorId = actor });
+            await db.SaveChangesAsync(ct); return Results.Created($"/api/v1/communications/messages/{row.Id}", row);
+        }).RequireAuthorization(p => p.RequireRole(editors));
+        api.MapPut("/messages/{id:guid}", async (Guid id, MessageInput input, ClaimsPrincipal principal, EllamDbContext db, CancellationToken ct) =>
+        {
+            if (!ValidMessage(input, creating: false) || input.Revision is null or < 1) return Results.BadRequest(new { error = "اطلاعات یا نسخه پیام معتبر نیست." });
+            if (!await ValidReferences(input, db, ct)) return Results.BadRequest(new { error = "کانال یا مخاطب انتخاب‌شده وجود ندارد." });
+            var row = await db.CommunicationMessages.SingleOrDefaultAsync(x => x.Id == id, ct); if (row is null) return Results.NotFound();
+            if (row.Revision != input.Revision) return Results.Conflict(new { error = "پیام هم‌زمان تغییر کرده است؛ فهرست را تازه کنید." });
+            if (row.Status is "Closed" or "Sent") return Results.Conflict(new { error = "پیام بسته یا ارسال‌شده قابل ویرایش نیست." });
+            var actor = Actor(principal); if (actor is null) return Results.Unauthorized();
+            row.ChannelId = input.ChannelId; row.ContactId = input.ContactId; row.Direction = input.Direction!; row.Status = input.Status!; row.Subject = input.Subject!.Trim(); row.Content = input.Content!.Trim(); row.Sender = input.Sender?.Trim() ?? ""; row.Revision++; row.UpdatedAt = DateTimeOffset.UtcNow;
+            if (row.Status == "Sent") db.CommunicationReceipts.Add(new CommunicationReceipt { MessageId = row.Id, Kind = "Manual", Status = "ManuallyMarkedSent", Details = "ثبت دستی؛ تحویل ارائه‌دهنده تأیید نشده است.", ActorId = actor });
+            try { await db.SaveChangesAsync(ct); } catch (DbUpdateConcurrencyException) { return Results.Conflict(new { error = "پیام هم‌زمان تغییر کرده است." }); }
+            return Results.Ok(row);
+        }).RequireAuthorization(p => p.RequireRole(editors));
+        api.MapGet("/messages/{id:guid}/receipts", async (Guid id, EllamDbContext db, CancellationToken ct) => !await db.CommunicationMessages.AnyAsync(x => x.Id == id, ct) ? Results.NotFound() : Results.Ok(await db.CommunicationReceipts.AsNoTracking().Where(x => x.MessageId == id).OrderByDescending(x => x.OccurredAt).Select(x => new { x.Id, x.Kind, x.Status, x.Details, x.ActorId, x.OccurredAt }).ToListAsync(ct)))
+            .RequireAuthorization(p => p.RequireRole(staff));
+        api.MapPost("/messages/{id:guid}/receipts", async (Guid id, ReceiptInput input, ClaimsPrincipal principal, EllamDbContext db, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(input.Status) || input.Status.Trim().Length > 32 || (input.Details?.Length ?? 0) > 1000) return Results.BadRequest(new { error = "وضعیت یا جزئیات رسید معتبر نیست." });
+            if (!await db.CommunicationMessages.AnyAsync(x => x.Id == id, ct)) return Results.NotFound();
+            var actor = Actor(principal); if (actor is null) return Results.Unauthorized();
+            var row = new CommunicationReceipt { MessageId = id, Status = input.Status.Trim(), Details = input.Details?.Trim() ?? "", ActorId = actor };
+            db.CommunicationReceipts.Add(row); await db.SaveChangesAsync(ct); return Results.Created($"/api/v1/communications/messages/{id}/receipts", new { row.Id, row.Kind, row.Status, row.Details, row.ActorId, row.OccurredAt });
+        }).RequireAuthorization(p => p.RequireRole(admins));
+    }
+
+    private static string? Actor(ClaimsPrincipal p) => p.FindFirstValue(ClaimTypes.NameIdentifier);
+    private static bool ValidChannel(ChannelInput i, bool creating) => !string.IsNullOrWhiteSpace(i.Name) && i.Name.Trim().Length <= 120 && i.Type is not null && ChannelTypes.Contains(i.Type) && i.Direction is not null && Directions.Contains(i.Direction) && i.Status is not null && ChannelStatuses.Contains(i.Status) && (i.Notes?.Length ?? 0) <= 1000 && (creating || i.Revision is > 0);
+    private static bool ValidMessage(MessageInput i, bool creating) => i.Direction is not null && MessageDirections.Contains(i.Direction) && i.Status is not null && MessageStatuses.Contains(i.Status) && !string.IsNullOrWhiteSpace(i.Subject) && i.Subject.Trim().Length <= 200 && !string.IsNullOrWhiteSpace(i.Content) && i.Content.Trim().Length <= 10000 && (i.Sender?.Length ?? 0) <= 254 && !(i.Direction == "Inbound" && i.Status == "Sent") && (creating || i.Revision is > 0);
+    private static async Task<bool> ValidReferences(MessageInput i, EllamDbContext db, CancellationToken ct) => (i.ChannelId is null || await db.CommunicationChannels.AnyAsync(x => x.Id == i.ChannelId, ct)) && (i.ContactId is null || await db.Contacts.AnyAsync(x => x.Id == i.ContactId, ct));
+    private static CommunicationMessage CreateMessage(MessageInput i, string actor) => new() { ChannelId = i.ChannelId, ContactId = i.ContactId, Direction = i.Direction!, Status = i.Status!, Subject = i.Subject!.Trim(), Content = i.Content!.Trim(), Sender = i.Sender?.Trim() ?? "", CreatedBy = actor };
+}

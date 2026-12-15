@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+.vs/
+.tools/
+__pycache__/
+*.py[cod]
+.venv/
+.venv-browser/
+.playwright-browsers/
+*.user
+appsettings.*.local.json
