@@ -14,6 +14,7 @@ public static class AuthEndpoints
 
     public static void MapAuthEndpoints(this WebApplication app, string issuer, string audience, string jwtKey)
     {
+var sessionLifetimeDays = Math.Clamp(app.Configuration.GetValue("Authentication:SessionLifetimeDays", 7), 1, 30);
 var auth = app.MapGroup("/api/v1/auth");
 auth.MapPost("/login", async (LoginRequest request, UserManager<IdentityUser> users, EllamDbContext db, HttpContext context) => {
     if (string.IsNullOrWhiteSpace(request.Username) || request.Username.Length > MaxUsernameLength || string.IsNullOrEmpty(request.Password) || request.Password.Length > MaxPasswordLength) return Results.Unauthorized();
@@ -24,7 +25,7 @@ auth.MapPost("/login", async (LoginRequest request, UserManager<IdentityUser> us
     if (!await users.CheckPasswordAsync(user, request.Password)) { await users.AccessFailedAsync(user); await transaction.CommitAsync(context.RequestAborted); return Results.Unauthorized(); }
     await users.ResetAccessFailedCountAsync(user); var roles = await users.GetRolesAsync(user);
     var sessionId = Guid.NewGuid(); var claims = new List<Claim> { new(JwtRegisteredClaimNames.Sub, user.Id), new(ClaimTypes.Name, user.UserName ?? ""), new(JwtRegisteredClaimNames.Jti, sessionId.ToString()) }; claims.AddRange(roles.Select(role => new Claim(ClaimTypes.Role, role)));
-    var expiry = DateTime.UtcNow.AddHours(1); db.AuthSessions.Add(new AuthSession { Id = sessionId, UserId = user.Id, ExpiresAt = expiry }); await db.SaveChangesAsync(); await transaction.CommitAsync(context.RequestAborted); var token = new JwtSecurityToken(issuer, audience, claims, expires: expiry, signingCredentials: new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)), SecurityAlgorithms.HmacSha256));
+    var expiry = DateTime.UtcNow.AddDays(sessionLifetimeDays); db.AuthSessions.Add(new AuthSession { Id = sessionId, UserId = user.Id, ExpiresAt = expiry }); await db.SaveChangesAsync(); await transaction.CommitAsync(context.RequestAborted); var token = new JwtSecurityToken(issuer, audience, claims, expires: expiry, signingCredentials: new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)), SecurityAlgorithms.HmacSha256));
     context.Response.Cookies.Append("ellam_access", new JwtSecurityTokenHandler().WriteToken(token), new CookieOptions { HttpOnly = true, Secure = !app.Environment.IsDevelopment() || context.Request.IsHttps, SameSite = SameSiteMode.Strict, IsEssential = true, Expires = expiry, Path = "/" });
     return Results.Ok(new { username = user.UserName, roles, expiresAt = expiry });
 }).RequireRateLimiting("login");
