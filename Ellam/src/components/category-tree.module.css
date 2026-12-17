@@ -1,0 +1,77 @@
+.page {
+  padding: 18px 22px;
+  min-height: calc(100dvh - 90px);
+  color: #20232a;
+  font: 13px/1.5 "Vazirmatn", Tahoma, sans-serif;
+}
+.tree {
+  width: fit-content;
+  max-width: 100%;
+  padding: 6px 6px 10px 12px;
+  background: #f8f8f8;
+  border-radius: 9px;
+}
+.tree h1 { font-size: inherit; font-weight: 700; }
+.tree ul { padding-inline-start: 19px; margin: 0; list-style: none; }
+.row, .branch, .tools, .leaf, .tools button {
+  display: flex;
+  align-items: center;
+}
+.row { width: fit-content; max-width: 100%; gap: 5px; }
+.branch, .leaf {
+  min-height: 23px;
+  gap: 5px;
+  text-align: start;
+  padding-inline-end: 4px;
+  border-radius: 3px;
+  overflow-wrap: anywhere;
+}
+.branch svg, .leaf svg { flex: none; }
+.branch::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 9px;
+  margin: 0 3px;
+  background: #757575;
+  clip-path: polygon(100% 0, 0 50%, 100% 100%);
+}
+.branch[aria-expanded="true"]::before {
+  background: #303030;
+  clip-path: polygon(0 100%, 100% 100%, 100% 20%);
+}
+.leaf { margin-inline-start: 18px; }
+.branch:hover { background: #e2edfb; }
+.branch:focus, .row:has(.tools:focus-within) :is(.branch,.leaf) { background: #ffeb75; }
+.count {
+  background: #e6ecf6;
+  color: #344967;
+  min-width: 24px;
+  border-radius: 10px;
+  padding: 0 6px;
+  font-size: 12px;
+  text-align: center;
+  flex: none;
+}
+.tools { gap: 2px; }
+.tools button {
+  justify-content: center;
+  width: 23px;
+  height: 23px;
+  color: #545d6e;
+  border-radius: 4px;
+}
+.tools svg { width: 14px; height: 14px; }
+.tools .add { color: #167043; }
+.tools .remove { color: #b32c37; }
+.tools button:hover { color: #202e50; background: #dfe7ef; }
+.search { display: block; width: calc(100% - 20px); margin: 4px 16px 6px 0; background: white; border: 1px solid #bec8d3; border-radius: 3px; padding: 3px 6px; }
+.tree p { color: #666; padding-inline-start: 16px; }
+.tree [role="alert"] { color: #a62222; }
+@media (hover: none), (max-width: 700px) {
+  .page { padding: 12px 6px; }
+  .tree ul { padding-inline-start: 13px; }
+  .branch, .leaf { min-height: 34px; }
+  .tools button { width: 27px; height: 32px; }
+  .row { flex-wrap: wrap; gap: 0; }
+}

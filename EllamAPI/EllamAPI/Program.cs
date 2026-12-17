@@ -129,6 +129,10 @@ builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy.Wi
 // otherwise shares the proxy's address. This limiter is per application process.
 builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    foreach (var (policy, limit) in new[] { ("visitor", 90), ("channel-hook", 300) })
+        options.AddPolicy(policy, context => RateLimitPartition.GetFixedWindowLimiter(
+            context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = limit, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
     options.AddPolicy("login", context => {
         var address = context.Connection.RemoteIpAddress;
         var key = address is null ? "unknown" : (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();

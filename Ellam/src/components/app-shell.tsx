@@ -15,7 +15,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [session, setSession] = useState<{ username: string; roles: string[] } | null>(null);
   useEffect(() => {
-    if (pathname === "/login") return;
+    if (pathname === "/login" || pathname.startsWith("/connect/")) return;
     const controller = new AbortController();
     apiFetch("/api/v1/auth/me", { signal: controller.signal }).then(async (response) => { if (response.ok) setSession(await response.json()); else setSession(null); }).catch(() => { if (!controller.signal.aborted) setSession(null); });
     return () => controller.abort();
@@ -26,7 +26,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileOpen]);
-  if (pathname === "/login") return <>{children}</>;
+  if (pathname === "/login" || pathname.startsWith("/connect/")) return <>{children}</>;
   return <div className="app-layout">
     {mobileOpen && <button className="mobile-backdrop" aria-label="بستن منو" onClick={() => setMobileOpen(false)} />}
     <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>

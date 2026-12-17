@@ -8,6 +8,12 @@ public sealed class CommunicationChannel
     public string Direction { get; set; } = "Inbound";
     public string Status { get; set; } = "Disconnected";
     public string Notes { get; set; } = string.Empty;
+    public int DailyLimit { get; set; } = 100;
+    public int IntervalSeconds { get; set; } = 2;
+    public string? WorkStart { get; set; }
+    public string? WorkEnd { get; set; }
+    public string? AssignedTo { get; set; }
+    public string? LastError { get; set; }
     public int Revision { get; set; } = 1;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -24,6 +30,8 @@ public sealed class CommunicationMessage
     public string Content { get; set; } = string.Empty;
     public string Sender { get; set; } = string.Empty;
     public string? ExternalId { get; set; }
+    public string? ThreadKey { get; set; }
+    public Guid? ReplyToId { get; set; }
     public string CreatedBy { get; set; } = string.Empty;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;

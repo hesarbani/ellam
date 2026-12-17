@@ -1,22 +1,19 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import Link from "next/link";
-import { ChevronDown, ChevronLeft, FolderTree, Link2, Pencil, Plus, Search, Trash2, X } from "lucide-react";
+import { Folder, FolderOpen, Folders, Link2, Pencil, Plus, Search, Trash2, X } from "lucide-react";
+import styles from "./category-tree.module.css";
 import { apiFetch } from "@/lib/api";
 import { DeleteDialog } from "@/components/record-dialog";
 import { BusinessCategoryPicker, type BusinessCategory } from "@/components/business-category-picker";
 import { CategorySourcesDialog } from "@/components/category-sources-dialog";
 
-type CategoryTreeNode = BusinessCategory & { children: CategoryTreeNode[] };
-type CategoryTreeResponse = Omit<BusinessCategory, "parentName"> & { children: CategoryTreeResponse[] };
+type CategoryDraft = Omit<BusinessCategory, "id"> & { id?: string };
+type CategoryTreeNode = BusinessCategory & { organizationCount: number; children: CategoryTreeNode[] };
+type CategoryTreeResponse = Omit<BusinessCategory, "parentName"> & { organizationCount: number; children: CategoryTreeResponse[] };
 
 function addParentNames(nodes: CategoryTreeResponse[], parentName: string | null = null): CategoryTreeNode[] {
   return nodes.map(node => ({ ...node, parentName, children: addParentNames(node.children, node.name) }));
-}
-
-function countNodes(nodes: CategoryTreeNode[]): number {
-  return nodes.reduce((count, node) => count + 1 + countNodes(node.children), 0);
 }
 
 function filterNodes(nodes: CategoryTreeNode[], search: string): CategoryTreeNode[] {
@@ -28,25 +25,17 @@ function filterNodes(nodes: CategoryTreeNode[], search: string): CategoryTreeNod
   });
 }
 
-function collectExpandable(nodes: CategoryTreeNode[], ids = new Set<string>()): Set<string> {
-  for (const node of nodes) {
-    if (node.children.length) ids.add(node.id);
-    collectExpandable(node.children, ids);
-  }
-  return ids;
-}
-
 function CategoryDialog({ item, error, saving, onClose, onSave }: {
-  item: BusinessCategory | "new";
+  item: CategoryDraft;
   error: string;
   saving: boolean;
   onClose: () => void;
   onSave: (name: string, parentId: string | null) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [name, setName] = useState(item === "new" ? "" : item.name);
-  const [parentId, setParentId] = useState<string | null>(item === "new" ? null : item.parentId);
-  const [parentName, setParentName] = useState(item === "new" ? "" : item.parentName ?? "");
+  const [name, setName] = useState(item.name);
+  const [parentId, setParentId] = useState<string | null>(item.parentId);
+  const [parentName, setParentName] = useState(item.parentName ?? "");
   useEffect(() => {
     const current = dialog.current;
     current?.showModal();
@@ -54,10 +43,10 @@ function CategoryDialog({ item, error, saving, onClose, onSave }: {
   }, []);
   return <dialog ref={dialog} className="record-dialog" aria-labelledby="category-dialog-title" onCancel={e => { e.preventDefault(); if (!saving) onClose(); }}>
     <form onSubmit={e => { e.preventDefault(); if (name.trim() && !saving) onSave(name.trim(), parentId); }}>
-      <div className="dialog-header"><div><h2 id="category-dialog-title">{item === "new" ? "دسته جدید" : "ویرایش دسته"}</h2><p>دسته بدون پدر، دسته اصلی است. برای ساخت زیردسته، دستهٔ والد را انتخاب کنید.</p></div><button type="button" className="icon-button" onClick={onClose} disabled={saving} aria-label="بستن"><X size={20}/></button></div>
+      <div className="dialog-header"><div><h2 id="category-dialog-title">{item.id ? "ویرایش دسته" : item.parentId ? "افزودن زیردسته" : "دسته جدید"}</h2><p>دسته بدون پدر، دسته اصلی است. برای ساخت زیردسته، دستهٔ والد را انتخاب کنید.</p></div><button type="button" className="icon-button" onClick={onClose} disabled={saving} aria-label="بستن"><X size={20}/></button></div>
       <fieldset className="record-fieldset" disabled={saving}><div className="dialog-fields">
         <div className="form-field"><label htmlFor="category-name">نام دسته <b>*</b></label><input id="category-name" required maxLength={150} value={name} onChange={e => setName(e.target.value)}/></div>
-        <div className="form-field"><label>دسته پدر</label><BusinessCategoryPicker value={parentId} selectedName={parentName} excludeId={item === "new" ? undefined : item.id} onChange={(id, selected) => { setParentId(id); setParentName(selected); }}/></div>
+        <div className="form-field"><label>دسته پدر</label><BusinessCategoryPicker value={parentId} selectedName={parentName} excludeId={item.id} onChange={(id, selected) => { setParentId(id); setParentName(selected); }}/></div>
       </div></fieldset>
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-actions"><button type="button" className="button button-secondary" disabled={saving} onClick={onClose}>انصراف</button><button type="submit" className="button button-primary" disabled={saving}>{saving ? "در حال ذخیره..." : "ذخیره"}</button></div>
@@ -69,11 +58,13 @@ export function BusinessCategoriesPage() {
   const [items, setItems] = useState<CategoryTreeNode[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
-  const [total, setTotal] = useState(0);
+  const [rootOpen, setRootOpen] = useState(true);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [collapsedMatches, setCollapsedMatches] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [editing, setEditing] = useState<BusinessCategory | "new" | null>(null);
+  const [editing, setEditing] = useState<CategoryDraft | null>(null);
   const [deleting, setDeleting] = useState<BusinessCategory | null>(null);
   const [sourceCategory, setSourceCategory] = useState<BusinessCategory | null>(null);
 
@@ -86,8 +77,6 @@ export function BusinessCategoriesPage() {
       const data = addParentNames(await response.json() as CategoryTreeResponse[]);
       if (signal?.aborted) return;
       setItems(data);
-      setTotal(countNodes(data));
-      setExpanded(current => current.size ? current : new Set(data.filter(node => node.children.length).map(node => node.id)));
     } catch {
       if (!signal?.aborted) setError("دریافت درخت دسته‌ها ممکن نشد؛ اتصال و دسترسی خود را بررسی کنید.");
     } finally {
@@ -107,15 +96,13 @@ export function BusinessCategoriesPage() {
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
   });
-  const openAll = () => setExpanded(collectExpandable(items));
-  const closeAll = () => setExpanded(new Set());
 
   async function save(name: string, parentId: string | null) {
     if (!editing || saving) return;
     setSaving(true); setError("");
     try {
-      const response = await apiFetch(`/api/v1/business-categories${editing === "new" ? "" : `/${editing.id}`}`, {
-        method: editing === "new" ? "POST" : "PUT",
+      const response = await apiFetch(`/api/v1/business-categories${!editing.id ? "" : `/${editing.id}`}`, {
+        method: !editing.id ? "POST" : "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, parentId }),
       });
@@ -124,6 +111,9 @@ export function BusinessCategoriesPage() {
         setError(body?.detail || body?.error || (response.status === 403 ? "نقش شما مجوز این عملیات را ندارد." : "ذخیره انجام نشد؛ نام و دسته پدر را بررسی کنید."));
         return;
       }
+      if (parentId) setExpanded(current => new Set(current).add(parentId));
+      setRootOpen(true);
+      setQuery("");
       setEditing(null);
       await load();
     } catch { setError("اتصال به سرور برقرار نشد."); }
@@ -146,38 +136,60 @@ export function BusinessCategoriesPage() {
     finally { setSaving(false); }
   }
 
-  const renderNodes = (nodes: CategoryTreeNode[], depth = 0): ReactNode => nodes.map(item => {
+  const renderNodes = (nodes: CategoryTreeNode[]): ReactNode => nodes.map(item => {
+    const searching = Boolean(query.trim());
     const hasChildren = item.children.length > 0;
-    const isOpen = query.trim() ? true : expanded.has(item.id);
-    return <li key={item.id} role="treeitem" aria-selected={false} aria-expanded={hasChildren ? isOpen : undefined}>
-      <div className="business-category-tree-row">
-        <div className="business-category-main" style={{ paddingInlineStart: `${depth * 22}px` }}>
+    const open = hasChildren && (searching ? !collapsedMatches.has(item.id) : expanded.has(item.id));
+    function toggleFolder() {
+      if (!searching) return toggle(item.id);
+      const next = new Set(collapsedMatches);
+      if (open) next.add(item.id); else next.delete(item.id);
+      setCollapsedMatches(next);
+    }
+    const Icon = open ? FolderOpen : Folder;
+    const label = <>
+      <Icon size={17} fill="#ffda66" stroke="#996710" strokeWidth={1.4}/>
+      <bdi>{item.name}</bdi>
+      <span className={styles.count} title="تعداد کسب‌وکارهای مستقیم این دسته" aria-label={`${item.organizationCount} کسب‌وکار مستقیم`}>
+        {item.organizationCount.toLocaleString("fa-IR")}
+      </span>
+    </>;
+    return <li key={item.id}>
+      <div className={styles.row}>
         {hasChildren
-          ? <button type="button" className="business-category-expander" onClick={() => toggle(item.id)} aria-label={`${isOpen ? "بستن" : "بازکردن"} زیرمجموعه‌های ${item.name}`} aria-expanded={isOpen}>{isOpen ? <ChevronDown size={16}/> : <ChevronLeft size={16}/>}</button>
-          : <span className="business-category-expander-spacer"><FolderTree size={13}/></span>}
-        <strong className="business-category-name">{item.name}</strong>
+          ? <button className={styles.branch} aria-expanded={open} onClick={toggleFolder}>{label}</button>
+          : <span className={styles.leaf}>{label}</span>}
+        <div className={styles.tools}>
+          <button className={styles.add} aria-label={`افزودن زیردسته به ${item.name}`} title="افزودن زیردسته"
+            onClick={() => { setError(""); setEditing({ name: "", parentId: item.id, parentName: item.name }); }}><Plus/></button>
+          <button aria-label={`ویرایش ${item.name}`} title="ویرایش" onClick={() => { setError(""); setEditing(item); }}><Pencil/></button>
+          <button className={styles.remove} aria-label={`حذف ${item.name}`} title="حذف" onClick={() => { setError(""); setDeleting(item); }}><Trash2/></button>
+          <button aria-label={`منابع ${item.name}`} title="منابع" onClick={() => setSourceCategory(item)}><Link2/></button>
         </div>
-        <span className="business-category-parent">{item.parentName || "دسته اصلی"}</span>
-        <div className="row-actions"><button type="button" className="row-action" aria-label={`منابع ${item.name}`} title="مشاهده منابع دسته" onClick={() => setSourceCategory(item)}><Link2 size={16}/></button><button type="button" className="row-action" aria-label={`ویرایش ${item.name}`} onClick={() => { setError(""); setEditing(item); }}><Pencil size={16}/></button><button type="button" className="row-action delete-action" aria-label={`حذف ${item.name}`} onClick={() => { setError(""); setDeleting(item); }}><Trash2 size={16}/></button></div>
       </div>
-      {hasChildren && isOpen && <ul role="group">{renderNodes(item.children, depth + 1)}</ul>}
+      {open && <ul>{renderNodes(item.children)}</ul>}
     </li>;
   });
 
-  const visibleCount = query.trim() ? countNodes(visible) : total;
-  return <main className="page-content">
-    <div className="breadcrumbs"><Link href="/">پیشخوان</Link> / بانک اطلاعاتی / دسته‌بندی</div>
-    <div className="page-heading"><div><div className="eyebrow"><span/> بانک اطلاعاتی</div><h1>دسته‌بندی کسب‌وکارها</h1><p>دسته‌های اصلی و زیرمجموعه‌های آن‌ها را در ساختار درختی مدیریت کنید.</p></div><button type="button" className="button button-primary" onClick={() => { setError(""); setEditing("new"); }}><Plus size={18}/> دسته جدید</button></div>
-    {error && !editing && !deleting && <div className="notice" role="alert">{error}</div>}
-    <section className="panel table-panel">
-      <div className="panel-header"><div><h2>درخت دسته‌ها</h2><p>{visibleCount.toLocaleString("fa-IR")} مورد{query.trim() ? " منطبق" : ""}</p></div>
-        <div className="business-category-toolbar"><label className="search-box"><Search size={17}/><span className="sr-only">جستجو</span><input value={query} onChange={e => setQuery(e.target.value)} placeholder="جستجوی نام دسته"/></label><button type="button" className="button button-secondary" onClick={openAll} disabled={loading || !items.length}>بازکردن همه</button><button type="button" className="button button-secondary" onClick={closeAll} disabled={loading || !items.length}>بستن همه</button></div>
+  return <main className={styles.page}>
+    <section className={styles.tree} aria-label="دسته‌بندی کسب‌وکارها">
+      <div className={styles.row}>
+        <h1><button className={styles.branch} aria-expanded={rootOpen} onClick={() => setRootOpen(!rootOpen)}>
+          <Folders size={17} fill="#b9ddf9" stroke="#326288"/>دسته‌بندی کسب‌وکارها
+        </button></h1>
+        <div className={styles.tools}>
+          <button title="دسته جدید" aria-label="دسته جدید" onClick={() => { setError(""); setEditing({ name: "", parentId: null, parentName: null }); }}><Plus/></button>
+          <button title="جستجوی دسته" aria-label="جستجوی دسته" aria-expanded={searchOpen}
+            onClick={() => { setSearchOpen(!searchOpen); setRootOpen(true); setQuery(""); }}>{searchOpen ? <X/> : <Search/>}</button>
+        </div>
       </div>
-      <div className="business-category-tree-wrap">
-        {loading ? <div className="empty-state">در حال دریافت درخت دسته‌ها...</div> : visible.length
-          ? <ul className="business-category-tree" role="tree" aria-label="ساختار دسته‌بندی کسب‌وکارها"><li className="business-category-tree-heading" role="presentation"><span>نام دسته</span><span>دسته پدر</span><span>عملیات</span></li>{renderNodes(visible)}</ul>
-          : <div className="empty-state">دسته‌ای پیدا نشد.</div>}
-      </div>
+      {searchOpen && <input autoFocus type="search" className={styles.search} aria-label="نام دسته" placeholder="جستجوی دسته"
+        value={query} onChange={event => { setQuery(event.target.value); setCollapsedMatches(new Set()); setRootOpen(true); }}
+        onKeyDown={event => { if (event.key === "Escape") { setQuery(""); setSearchOpen(false); } }}/>}
+      {error && !editing && !deleting && <p role="alert">{error}</p>}
+      {rootOpen && (loading ? <p role="status">در حال دریافت…</p>
+        : visible.length ? <ul>{renderNodes(visible)}</ul>
+        : !error && <p>دسته‌ای پیدا نشد.</p>)}
     </section>
     {sourceCategory && <CategorySourcesDialog category={sourceCategory} onClose={() => setSourceCategory(null)}/>}
     {editing && <CategoryDialog item={editing} error={error} saving={saving} onClose={() => { setEditing(null); setError(""); }} onSave={(name, parentId) => void save(name, parentId)}/>}

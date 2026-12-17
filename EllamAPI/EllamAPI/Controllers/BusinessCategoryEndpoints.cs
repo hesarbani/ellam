@@ -31,7 +31,12 @@ public static class BusinessCategoryEndpoints
         group.MapGet("/tree", async (EllamDbContext db, CancellationToken ct) => {
             var rows = await db.BusinessCategories.AsNoTracking().OrderBy(x => x.Name).ThenBy(x => x.Id).Take(5001).ToListAsync(ct);
             if (rows.Count > 5000) return Results.Problem("تعداد دسته‌ها از حد مجاز نمایش درخت بیشتر است؛ از فهرست صفحه‌بندی‌شده استفاده کنید.", statusCode: 422);
-            var nodes = rows.ToDictionary(x => x.Id, x => new BusinessCategoryNode(x.Id, x.Name, x.ParentId));
+            var counts = await db.Organizations.AsNoTracking()
+                .Where(o => o.CategoryId.HasValue && o.MergedIntoOrganizationId == null)
+                .GroupBy(o => o.CategoryId!.Value)
+                .Select(g => new { CategoryId = g.Key, Count = g.Count() })
+                .ToDictionaryAsync(x => x.CategoryId, x => x.Count, ct);
+            var nodes = rows.ToDictionary(x => x.Id, x => new BusinessCategoryNode(x.Id, x.Name, x.ParentId, counts.GetValueOrDefault(x.Id)));
             var roots = new List<BusinessCategoryNode>();
             foreach (var node in nodes.Values) { if (node.ParentId is { } id && nodes.TryGetValue(id, out var parent)) parent.Children.Add(node); else roots.Add(node); }
             return Results.Ok(roots);
@@ -69,4 +74,7 @@ public static class BusinessCategoryEndpoints
     private static string? Validate(BusinessCategoryInput input) => string.IsNullOrWhiteSpace(input.Name) || input.Name.Trim().Length > 150 ? "نام دسته باید بین ۱ تا ۱۵۰ نویسه باشد." : null;
 }
 public sealed record BusinessCategoryInput(string Name, Guid? ParentId);
-public sealed record BusinessCategoryNode(Guid Id, string Name, Guid? ParentId) { public List<BusinessCategoryNode> Children { get; } = []; }
+public sealed record BusinessCategoryNode(Guid Id, string Name, Guid? ParentId, int OrganizationCount)
+{
+    public List<BusinessCategoryNode> Children { get; } = [];
+}

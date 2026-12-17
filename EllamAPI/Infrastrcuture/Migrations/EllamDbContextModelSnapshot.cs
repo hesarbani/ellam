@@ -347,6 +347,9 @@ namespace Infrastrcuture.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
 
+                    b.Property<Guid?>("AudienceSegmentId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<decimal?>("Budget")
                         .HasPrecision(18, 2)
                         .HasColumnType("decimal(18,2)");
@@ -415,6 +418,8 @@ namespace Infrastrcuture.Migrations
                         .HasColumnType("int");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("AudienceSegmentId");
 
                     b.HasIndex("ProductId");
 
@@ -561,13 +566,29 @@ namespace Infrastrcuture.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("AssignedTo")
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("datetimeoffset");
+
+                    b.Property<int>("DailyLimit")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(100);
 
                     b.Property<string>("Direction")
                         .IsRequired()
                         .HasMaxLength(16)
                         .HasColumnType("nvarchar(16)");
+
+                    b.Property<int>("IntervalSeconds")
+                        .HasColumnType("int");
+
+                    b.Property<string>("LastError")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
 
                     b.Property<string>("Name")
                         .IsRequired()
@@ -596,6 +617,14 @@ namespace Infrastrcuture.Migrations
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("datetimeoffset");
 
+                    b.Property<string>("WorkEnd")
+                        .HasMaxLength(5)
+                        .HasColumnType("nvarchar(5)");
+
+                    b.Property<string>("WorkStart")
+                        .HasMaxLength(5)
+                        .HasColumnType("nvarchar(5)");
+
                     b.HasKey("Id");
 
                     b.HasIndex("Name")
@@ -603,7 +632,7 @@ namespace Infrastrcuture.Migrations
 
                     b.ToTable("CommunicationChannels", t =>
                         {
-                            t.HasCheckConstraint("CK_CommunicationChannel_Type", "[Type] IN ('WebForm','Email','Sms','Phone','Manual','Messaging') AND [Direction] IN ('Inbound','Outbound','Both') AND [Status] IN ('Disconnected','Configured','Active','Disabled')");
+                            t.HasCheckConstraint("CK_CommunicationChannel_Type", "[Type] IN ('WebForm','Email','Sms','Phone','Manual','Messaging','WhatsApp','Telegram','Instagram','Bale','Eitaa','Rubika','LiveChat','Webhook') AND [Direction] IN ('Inbound','Outbound','Both') AND [Status] IN ('Disconnected','Configured','Active','Disabled')");
                         });
                 });
 
@@ -670,6 +699,9 @@ namespace Infrastrcuture.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
 
+                    b.Property<Guid?>("ReplyToId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<int>("Revision")
                         .IsConcurrencyToken()
                         .HasColumnType("int");
@@ -689,6 +721,10 @@ namespace Infrastrcuture.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
 
+                    b.Property<string>("ThreadKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("datetimeoffset");
 
@@ -700,11 +736,13 @@ namespace Infrastrcuture.Migrations
                         .IsUnique()
                         .HasFilter("[ExternalId] IS NOT NULL");
 
+                    b.HasIndex("ChannelId", "ThreadKey", "CreatedAt");
+
                     b.HasIndex("Direction", "Status", "CreatedAt");
 
                     b.ToTable("CommunicationMessages", t =>
                         {
-                            t.HasCheckConstraint("CK_CommunicationMessage_State", "[Direction] IN ('Inbound','Outbound') AND [Status] IN ('Unread','Read','Draft','Sent','Failed','Closed')");
+                            t.HasCheckConstraint("CK_CommunicationMessage_State", "[Direction] IN ('Inbound','Outbound') AND [Status] IN ('Unread','Read','Draft','Sent','Failed','Closed','Sending')");
                         });
                 });
 
@@ -2848,6 +2886,11 @@ namespace Infrastrcuture.Migrations
 
             modelBuilder.Entity("Domain.Campaign", b =>
                 {
+                    b.HasOne("Domain.CustomerSegment", null)
+                        .WithMany()
+                        .HasForeignKey("AudienceSegmentId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("Domain.Product", null)
                         .WithMany()
                         .HasForeignKey("ProductId")
