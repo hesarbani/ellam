@@ -5,6 +5,7 @@ It neither retries requests nor attempts to evade a remote restriction.
 """
 from __future__ import annotations
 
+from .retry_after import retry_seconds
 from collections import deque
 from threading import Lock
 from time import monotonic
@@ -51,13 +52,17 @@ class BrowserRequestGuard:
                 except Exception:
                     allowed, reason = False, 'BUDGET_STORAGE_FAILED'
                 if not allowed:
-                    self._reason = reason if reason in {'BUDGET_STORAGE_FAILED', 'BUDGET_CLOCK_ROLLBACK', 'SHARED_BUDGET_EXHAUSTED'} else 'BUDGET_STORAGE_FAILED'
+                    self._reason = reason if reason in {'BUDGET_STORAGE_FAILED', 'BUDGET_CLOCK_ROLLBACK', 'SHARED_BUDGET_EXHAUSTED', 'RATE_LIMITED'} else 'BUDGET_STORAGE_FAILED'
                     return False
             self._times.append(now)
             self._total += 1
             return True
 
-    def observe_response(self, url: str, status: int) -> None:
+    def observe_browser_response(self, response):
+        value = response.headers.get("retry-after") if response.status in (429, 503) else None
+        self.observe_response(response.url, response.status, value)
+
+    def observe_response(self, url: str, status: int, retry_after=None) -> None:
         try:
             parts = urlsplit(url)
             host = (parts.hostname or '').lower().rstrip('.')
@@ -66,6 +71,11 @@ class BrowserRequestGuard:
         except ValueError:
             return
         reason = {401: 'AUTH_REQUIRED', 403: 'ACCESS_DENIED', 429: 'RATE_LIMITED'}.get(status)
+        delay = retry_seconds(retry_after)
+        if status == 429 or (status == 503 and delay):
+            reason = 'RATE_LIMITED'
+            if self._shared_budget is not None and not self._shared_budget.defer(delay or 3600):
+                reason = 'BUDGET_STORAGE_FAILED'
         if reason:
             with self._lock:
                 if not self._reason:

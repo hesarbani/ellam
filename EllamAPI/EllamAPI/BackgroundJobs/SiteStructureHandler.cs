@@ -65,7 +65,7 @@ public static class SiteStructureEnqueue
     }
 }
 
-public sealed class SiteStructureHandler(EllamDbContext db, IDiscoveryPreview preview, AiSettingsStore settingsStore, WebsiteStructureAiAnalyzer? analyzer = null, IConfiguration? configuration = null) : IJobHandler
+public sealed class SiteStructureHandler(EllamDbContext db, IStoredPages pages, AiSettingsStore settingsStore, WebsiteStructureAiAnalyzer? analyzer = null, IConfiguration? configuration = null) : IJobHandler
 {
     public const string Kind = "site-structure-analysis";
     public async Task<JobResult> HandleAsync(JobLease lease, CancellationToken ct)
@@ -94,15 +94,9 @@ public sealed class SiteStructureHandler(EllamDbContext db, IDiscoveryPreview pr
             foreach (var url in urls)
             {
                 if (!await Current(job, ct)) return JobResult.Success();
-                if (configuration is not null)
-                {
-                    var host = new Uri(source.BaseUrl).IdnHost;
-                    await DomainRequestThrottle.WaitAsync(db, host, TimeSpan.FromSeconds(CrawlHandler.RequestIntervalSeconds(configuration, host)), ct);
-                    if (!await Current(job, ct)) return JobResult.Success();
-                }
                 try
                 {
-                    var fetched = await preview.FetchForStructure(url, new Uri(source.BaseUrl).IdnHost, ct);
+                    var fetched = await pages.Structure(source.Id, url, ct);
                     if (fetched.Observation.SourceUrl != url || fetched.HtmlSample.Length > 24000 || fetched.JsonLdSample.Length > 24000) continue;
                     var htmlLimit = job.Policy.Provider == "OpenAICompatible" ? 1000 : 3000;
                     var html = fetched.HtmlSample.Length <= htmlLimit ? fetched.HtmlSample : fetched.HtmlSample[..(htmlLimit / 2)] + "\n" + fetched.HtmlSample[^(htmlLimit / 2)..];
@@ -141,18 +135,12 @@ public sealed class SiteStructureHandler(EllamDbContext db, IDiscoveryPreview pr
             foreach (var sample in holdoutSamples.Where(x => WebsiteProfileExecutor.HasSpecificPageScope(validationProfile, x.PageUrl)).Take(10))
             {
                 if (!await Current(job, ct)) return JobResult.Success();
-                if (configuration is not null)
-                {
-                    var host = new Uri(source.BaseUrl).IdnHost;
-                    await DomainRequestThrottle.WaitAsync(db, host, TimeSpan.FromSeconds(CrawlHandler.RequestIntervalSeconds(configuration, host)), ct);
-                    if (!await Current(job, ct)) return JobResult.Success();
-                }
-                try { observations.Add(await preview.FetchForProfile(sample.PageUrl, new Uri(source.BaseUrl).IdnHost, effectivePageType is "Listing" or "Category", analysis.RulesJson, ct)); }
+                try { observations.Add(await pages.Profile(source.Id, sample.PageUrl, effectivePageType is "Listing" or "Category", analysis.RulesJson, ct)); }
                 catch (DiscoveryPreviewException ex) when (ex.HttpStatus is 403 or 429) { return new(JobFailure.Permanent, $"SOURCE_HTTP_{ex.HttpStatus}"); }
                 catch (DiscoveryPreviewException) { /* Insufficient independent evidence leaves the proposal inactive. */ }
             }
             // Listing cards are not labelled as such on many real websites. The
-            // selector is only a hypothesis: fetch a small bounded set of its
+            // selector is only a hypothesis: read a small bounded set of its
             // destinations without any profile and require the ordinary extractor
             // to identify each destination as a business independently. These
             // extra witnesses are used solely for validation, never for category
@@ -163,20 +151,19 @@ public sealed class SiteStructureHandler(EllamDbContext db, IDiscoveryPreview pr
                 var targets = observations.Where(x => !x.IsBusinessDetail && (x.CategoryListingLinks?.Length ?? 0) == 0)
                     .SelectMany(x => x.ProfileLinkValues is not null && x.ProfileLinkValues.TryGetValue("detail_link", out var links) ? links : [])
                     .Select(x => x.Url).Distinct(StringComparer.Ordinal).ToArray();
-                destinationLimitExceeded = targets.Length > 30;
-                if (targets.Length is > 0 and <= 30)
+                var limit = Math.Clamp(configuration?.GetValue<int?>("SiteStructure:MaxValidationDestinations") ?? 30, 1, 150);
+                destinationLimitExceeded = targets.Length > limit;
+                if (targets.Length > 0 && !destinationLimitExceeded)
                 {
                     var verified = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var target in targets)
                     {
                         if (!CrawlHandler.TryCanonical(target, source.BaseUrl, out var safe) || safe != target) continue;
                         if (!await Current(job, ct)) return JobResult.Success();
-                        if (configuration is not null)
-                            await DomainRequestThrottle.WaitAsync(db, new Uri(source.BaseUrl).IdnHost, TimeSpan.FromSeconds(CrawlHandler.RequestIntervalSeconds(configuration, new Uri(source.BaseUrl).IdnHost)), ct);
                         if (!await Current(job, ct)) return JobResult.Success();
                         try
                         {
-                            var detail = await preview.Fetch(target, new Uri(source.BaseUrl).IdnHost, ct);
+                            var detail = (await pages.Read(source.Id, target, ct)).Observation;
                             if (detail.SourceUrl == target && detail.IsBusinessDetail && !string.IsNullOrWhiteSpace(detail.BusinessName)) verified.Add(target);
                         }
                         catch (DiscoveryPreviewException ex) when (ex.HttpStatus is 403 or 429) { return new(JobFailure.Permanent, $"SOURCE_HTTP_{ex.HttpStatus}"); }
@@ -239,8 +226,7 @@ public sealed class SiteStructureHandler(EllamDbContext db, IDiscoveryPreview pr
         catch (SiteStructureAiException ex)
         {
             // Fixed codes and numeric HTTP statuses only; never persist response bodies, keys or prompts.
-            var permanent = ex.Code is "STRUCTURE_AI_PAGE_TYPE_UNKNOWN" or "STRUCTURE_AI_INVALID_OUTPUT" or "STRUCTURE_AI_MALFORMED_JSON" or "STRUCTURE_AI_MISSING_FIELD" or "STRUCTURE_AI_INVALID_SHAPE" or "STRUCTURE_AI_INVALID_FIELD_COUNT" or "STRUCTURE_AI_AMBIGUOUS_FIELDS" or "NO_STRUCTURE_FIELDS" or "STRUCTURE_AI_INVALID_EVIDENCE" or "STRUCTURE_AI_INVALID_RULE" or "STRUCTURE_AI_HTTP_400" or "STRUCTURE_AI_HTTP_401" or "STRUCTURE_AI_HTTP_403" or "STRUCTURE_AI_HTTP_404" or "STRUCTURE_AI_HTTP_422";
-            return new(permanent ? JobFailure.Permanent : JobFailure.Retryable, ex.Code);
+            return new(ex.Retryable ? JobFailure.Retryable : JobFailure.Permanent, ex.Code);
         }
         catch (BusinessPageAiException) { return new(JobFailure.Permanent, "STRUCTURE_AI_INPUT_INVALID"); }
         catch (InvalidOperationException) { return new(JobFailure.Retryable, "STRUCTURE_AI_INVALID_OPERATION"); }

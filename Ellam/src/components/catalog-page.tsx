@@ -1,4 +1,5 @@
 "use client";
+import { audienceLabel } from "@/config/navigation";
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { Archive, BookOpen, Check, Eye, Pencil, Plus, RotateCcw, Search, Send, Trash2, Undo2 } from "lucide-react";
@@ -35,9 +36,9 @@ export function CatalogPage({ type }: { type: keyof typeof configs }) {
   async function changeProductStatus(item: Product, action: string) { if (saving) return; setSaving(true); setError(""); try { const response = await apiFetch(`/api/v1/products/${item.id}/status`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, expectedUpdatedAt: item.updatedAt }) }); if (!response.ok) { setError(response.status === 403 ? "نقش شما مجوز این عملیات را ندارد." : response.status === 409 ? "محصول هم‌زمان تغییر کرده؛ فهرست را تازه کنید." : "تغییر وضعیت انجام نشد."); return; } await load(); } catch { setError("اتصال به سرور برقرار نشد."); } finally { setSaving(false); } }
   return (
     <main className="page-content">
-      <div className="breadcrumbs"><Link href="/">پیشخوان</Link> / {config.title}</div>
+      <div className="breadcrumbs"><Link href="/">پیشخوان</Link> / {type === "organizations" && <>{audienceLabel} / </>}{config.title}</div>
       <div className="page-heading">
-        <div><div className="eyebrow"><span /> مدیریت اطلاعات</div><h1>{config.title}</h1><p>اطلاعات ثبت‌شده در پایگاه داده.</p></div>
+        <div><div className="eyebrow"><span /> {type === "organizations" ? audienceLabel : "مدیریت اطلاعات"}</div><h1>{config.title}</h1><p>اطلاعات ثبت‌شده در پایگاه داده.</p></div>
         <button className="button button-primary" type="button" onClick={() => { setError(""); setCategoryId(null); setCategoryName(""); setEditing("new"); }}><Plus size={18} />{config.add}</button>
       </div>
       <div className="notice"><div><strong>{type === "products" ? "محصولات و خدمات" : "اطلاعات کسب‌وکار"}</strong><p>{type === "products" ? "پیش‌نویس را برای بررسی بفرستید؛ پس از تأیید مدیر، محصول یا خدمت منتشر می‌شود." : "ثبت شماره تماس به معنی اجازه تماس یا ارسال پیام نیست."}</p></div></div>
@@ -73,7 +74,12 @@ export function CatalogPage({ type }: { type: keyof typeof configs }) {
       </section>
       {details && <OrganizationDetailsDialog id={details.id} categoryName={details.categoryName} onClose={() => setDetails(null)} onRefreshed={() => { void load(); }} />}
       {knowledgeProduct && <ProductKnowledgeDialog productId={knowledgeProduct.id} productName={knowledgeProduct.name} onClose={() => setKnowledgeProduct(null)} />}
-      {editing && <RecordDialog title={editing === "new" ? config.add : `ویرایش ${editing.name}`} fields={config.fields} statusOptions={[]} formattedNumberFields={type === "products" ? ["مبلغ هر واحد"] : []} multilineFields={type === "products" ? { "توضیحات": 2000, "شرایط قیمت": 300 } : { "توضیحات": 2000, "نشانی": 1000 }} fieldOptions={type === "products" ? { "نوع محصول": Object.values(productKinds), "مدل قیمت": ["ثابت", "توافقی"], "ارز": ["ریال", "تومان"] } : { "نوع شخص": ["نامشخص", "حقیقی", "حقوقی"] }} fieldExtras={type === "organizations" ? { "دسته شغلی منبع": <BusinessCategoryPicker value={categoryId} selectedName={categoryName} onChange={(id, name) => { setCategoryId(id); setCategoryName(name); }} /> } : {}} sample={false} externalError={error} saving={saving} description={type === "products" && editing !== "new" && "kind" in editing && editing.status === "Active" ? "پس از ذخیره، محصول برای تأیید دوباره به وضعیت بررسی می‌رود و تا تأیید، در کمپین‌ها قابل انتخاب نیست." : undefined} record={editing === "new" ? undefined : { id: editing.id, values: toValues(editing) }} onClose={() => { setError(""); setEditing(null); }} onSave={(values) => { if (!saving) void save(values); }} />}
+      {editing && <RecordDialog steps={type==="products" && editing==="new" ? [
+        {title:"معرفی",fields:[0,1,10]},
+        {title:"قیمت",fields:[2,3,4,5,11]},
+        {title:"اعتبار",fields:[7,8]},
+        {title:"سفارش و موجودی",fields:[6,9]}
+      ] : undefined} title={editing === "new" ? config.add : `ویرایش ${editing.name}`} fields={config.fields} statusOptions={[]} formattedNumberFields={type === "products" ? ["مبلغ هر واحد"] : []} multilineFields={type === "products" ? { "توضیحات": 2000, "شرایط قیمت": 300 } : { "توضیحات": 2000, "نشانی": 1000 }} fieldOptions={type === "products" ? { "نوع محصول": Object.values(productKinds), "مدل قیمت": ["ثابت", "توافقی"], "ارز": ["ریال", "تومان"] } : { "نوع شخص": ["نامشخص", "حقیقی", "حقوقی"] }} fieldExtras={type === "organizations" ? { "دسته شغلی منبع": <BusinessCategoryPicker value={categoryId} selectedName={categoryName} onChange={(id, name) => { setCategoryId(id); setCategoryName(name); }} /> } : {}} sample={false} externalError={error} saving={saving} description={type === "products" && editing !== "new" && "kind" in editing && editing.status === "Active" ? "پس از ذخیره، محصول برای تأیید دوباره به وضعیت بررسی می‌رود و تا تأیید، در کمپین‌ها قابل انتخاب نیست." : undefined} record={editing === "new" ? undefined : { id: editing.id, values: toValues(editing) }} onClose={() => { setError(""); setEditing(null); }} onSave={(values) => { if (!saving) void save(values); }} />}
       {deleting && <DeleteDialog sample={false} name={deleting.name} error={error} saving={saving} onClose={() => { setError(""); setDeleting(null); }} onConfirm={() => { void remove(); }} />}
     </main>
   );

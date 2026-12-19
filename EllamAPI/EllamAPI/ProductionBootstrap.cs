@@ -13,7 +13,8 @@ internal static class ProductionBootstrap
             throw new InvalidOperationException("Weak bootstrap passwords are not permitted in production.");
         var username = configuration["Bootstrap:Username"];
         var password = configuration["Bootstrap:Password"];
-        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password))
+        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password) ||
+            username.Length > AuthEndpoints.MaxUsernameLength || password.Length > AuthEndpoints.MaxPasswordLength)
             throw new InvalidOperationException("Bootstrap username and password are required from protected configuration.");
 
         var db = services.GetRequiredService<EllamDbContext>();

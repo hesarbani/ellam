@@ -25,7 +25,6 @@ export function WebsiteProfileDialog({ source, onClose }: { source: { id: string
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [analysisUrl, setAnalysisUrl] = useState(source.baseUrl);
-  const [allowExternalTransfer, setAllowExternalTransfer] = useState(false);
   const [suggestions, setSuggestions] = useState<Suggestion[] | null>(null);
   const [suggestionsPage, setSuggestionsPage] = useState(1);
   const [activeTab, setActiveTab] = useState<"structure" | "business" | "profiles" | "manual" | "access" | "schedule">("structure");
@@ -83,7 +82,7 @@ export function WebsiteProfileDialog({ source, onClose }: { source: { id: string
     if (busy) return;
     setBusy(true); setError(""); setMessage(""); setSuggestions(null);
     try {
-      const response = await apiFetch(`${base}/analyze-page`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: analysisUrl.trim(), allowExternalTransfer }) });
+      const response = await apiFetch(`${base}/analyze-page`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: analysisUrl.trim(), allowExternalTransfer: false }) });
       if (!response.ok) {
         const detail = await response.json().catch(() => null);
         throw new Error(detail?.error ?? detail?.detail ?? "تحلیل صفحه انجام نشد.");
@@ -117,8 +116,8 @@ export function WebsiteProfileDialog({ source, onClose }: { source: { id: string
     <div className="website-profile-section-heading"><h3>تحلیل یک صفحه</h3><p>یک نشانی مشخص را برای دریافت پیشنهادهای دارای شاهد بررسی کنید.</p></div>
     <form onSubmit={(event) => { event.preventDefault(); void analyzePage(); }}>
       <div className="dialog-fields"><label className="form-field">نشانی صفحه برای پیش‌نمایش تحلیل هوشمند<input type="url" dir="ltr" value={analysisUrl} onChange={(event) => setAnalysisUrl(event.target.value)} required /></label></div>
-      <label><input type="checkbox" checked={allowExternalTransfer} onChange={(event) => setAllowExternalTransfer(event.target.checked)} /> انتقال متن این صفحه به سرویس هوش مصنوعی خارجی را می‌پذیرم.</label>
-      <p>پیشنهادها با شاهد نمایش داده می‌شوند و خودکار ذخیره یا به قواعد خزش تبدیل نمی‌شوند. برای هوش مصنوعی محلی، رضایت انتقال خارجی لازم نیست.</p>
+      <p>فقط نسخهٔ ذخیره‌شده در اعلام با مدل داخلی تحلیل می‌شود.</p>
+      <p>پیشنهادها با شاهد نمایش داده می‌شوند و خودکار ذخیره یا به قواعد خزش تبدیل نمی‌شوند.</p>
       <div className="dialog-actions"><button type="submit" className="button button-secondary" disabled={busy}>{busy ? "در حال پردازش..." : "تحلیل صفحه"}</button></div>
     </form>
     {suggestions && <><div className="table-wrap"><table><thead><tr><th>ویژگی</th><th>مقدار پیشنهادی</th><th>شاهد در صفحه</th></tr></thead><tbody>{suggestions.slice((suggestionsPage - 1) * 10, suggestionsPage * 10).map((item, index) => <tr key={`${item.key}-${index}`}><td>{item.key}</td><td>{item.value}</td><td>{item.evidence}</td></tr>)}</tbody></table>{suggestions.length === 0 && <div className="empty-state">پیشنهادی با شاهد معتبر پیدا نشد.</div>}</div>{suggestions.length > 0 && <Pagination page={suggestionsPage} pageSize={10} total={suggestions.length} onPageChange={setSuggestionsPage} />}</>}

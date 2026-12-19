@@ -1,6 +1,7 @@
 """Extract a single structured business explicitly identified as the current page."""
 import json
 import math
+from .business_images import business_images
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit, urljoin
 
@@ -116,6 +117,32 @@ def extract_identified_business(html, source_url):
     identity = node.get('@id') if '@id' in node else (node.get('url') if source.path not in ('', '/') else None)
     if canonical and same_page(identity) and unquote(urlsplit(identity).path).rstrip('/') == unquote(urlsplit(canonical).path).rstrip('/'):
         result['business_identity_url'] = canonical
+    result['_structured_category'] = structured_category(node)
+    geo = node.get('geo') if isinstance(node.get('geo'), dict) else {}
+    for key, bound in (('latitude', 90), ('longitude', 180)):
+        try:
+            value = geo.get(key)
+            if isinstance(value, bool):
+                continue
+            value = float(value)
+            if math.isfinite(value) and -bound <= value <= bound:
+                result[key] = value
+        except (ValueError, TypeError):
+            pass
+    result['email'] = clean(node.get('email'), 254)
+    result.update(business_images(node.get('image')))
+    value = clean(node.get('url'), 1000)
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme in ('http', 'https') and parsed.hostname and parsed.username is None
+                and parsed.password is None and parsed.port != 0 and not same_page(value)):
+            result['website'] = value
+    except ValueError:
+        pass
+    return result
+
+
+def structured_category(node):
     categories = set()
     ambiguous = False
     for key in ('category', 'serviceType', 'medicalSpecialty'):
@@ -135,37 +162,5 @@ def extract_identified_business(html, source_url):
             else:
                 categories.add(label)
     if not ambiguous and len(categories) == 1:
-        result['_structured_category'] = next(iter(categories))
-    geo = node.get('geo') if isinstance(node.get('geo'), dict) else {}
-    for key, bound in (('latitude', 90), ('longitude', 180)):
-        try:
-            value = geo.get(key)
-            if isinstance(value, bool):
-                continue
-            value = float(value)
-            if math.isfinite(value) and -bound <= value <= bound:
-                result[key] = value
-        except (ValueError, TypeError):
-            pass
-    result['email'] = clean(node.get('email'), 254)
-    for key, output in (('url', 'website'), ('image', 'image_url')):
-        value = node.get(key)
-        # Schema.org permits an ImageObject as well as a URL. Only accept a
-        # single unambiguous URL from that object; never guess among images.
-        if key == 'image' and isinstance(value, dict):
-            kinds = value.get('@type', [])
-            kinds = [kinds] if isinstance(kinds, str) else kinds
-            if isinstance(kinds, list) and any(isinstance(kind, str) and kind.lower().rsplit('/', 1)[-1] == 'imageobject' for kind in kinds):
-                candidates = {clean(value.get(field), 1000) for field in ('url', 'contentUrl')} - {''}
-                value = next(iter(candidates)) if len(candidates) == 1 else ''
-            else:
-                value = ''
-        value = clean(value, 1000)
-        try:
-            parsed = urlsplit(value)
-            if (parsed.scheme in ('http', 'https') and parsed.hostname and parsed.username is None
-                    and parsed.password is None and parsed.port != 0 and (key != 'url' or not same_page(value))):
-                result[output] = value
-        except ValueError:
-            pass
-    return result
+        return next(iter(categories))
+    return None

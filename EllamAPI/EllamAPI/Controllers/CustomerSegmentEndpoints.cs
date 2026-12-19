@@ -119,6 +119,6 @@ public static class CustomerSegmentEndpoints
         item.ProvincesJson = System.Text.Json.JsonSerializer.Serialize(provinces); item.CitiesJson = System.Text.Json.JsonSerializer.Serialize(cities);
         item.PartyType = input.PartyType?.Trim() ?? ""; item.UpdatedBy = actor;
     }
-    private static Guid[] ReadIds(string json, Guid? legacy) { try { var values = System.Text.Json.JsonSerializer.Deserialize<Guid[]>(json) ?? []; return values.Length > 0 ? values : legacy is { } id ? [id] : []; } catch (System.Text.Json.JsonException) { return legacy is { } id ? [id] : []; } }
-    private static string[] ReadStrings(string json, string legacy) { try { var values = System.Text.Json.JsonSerializer.Deserialize<string[]>(json) ?? []; return values.Length > 0 ? values : string.IsNullOrWhiteSpace(legacy) ? [] : [legacy]; } catch (System.Text.Json.JsonException) { return string.IsNullOrWhiteSpace(legacy) ? [] : [legacy]; } }
+    internal static Guid[] ReadIds(string json, Guid? legacy) { try { var values = System.Text.Json.JsonSerializer.Deserialize<Guid[]>(json) ?? []; return values.Length > 0 ? values : legacy is { } id ? [id] : []; } catch (System.Text.Json.JsonException) { return legacy is { } id ? [id] : []; } }
+    internal static string[] ReadStrings(string json, string legacy) { try { var values = System.Text.Json.JsonSerializer.Deserialize<string[]>(json) ?? []; return values.Length > 0 ? values : string.IsNullOrWhiteSpace(legacy) ? [] : [legacy]; } catch (System.Text.Json.JsonException) { return string.IsNullOrWhiteSpace(legacy) ? [] : [legacy]; } }
 }

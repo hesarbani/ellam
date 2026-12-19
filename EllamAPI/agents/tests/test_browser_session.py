@@ -194,7 +194,7 @@ class BrowserSessionPolicyTests(unittest.TestCase):
         handlers = {}
         context.on.side_effect = lambda name, fn: handlers.update({name: fn})
         def goto(*args, **kwargs):
-            handlers['response'](Mock(url='https://api.divar.ir/resource', status=429))
+            handlers['response'](Mock(url='https://api.divar.ir/resource', status=429, headers={'retry-after': '7140'}))
             return Mock(status=200)
         page.goto.side_effect = goto
         driver = MagicMock()
@@ -210,10 +210,12 @@ class BrowserSessionPolicyTests(unittest.TestCase):
              patch("ellam_agents.browser_session._lock_profile"), \
              patch("ellam_agents.browser_session.BrowserProxy", return_value=proxy), \
              patch("playwright.sync_api.sync_playwright", return_value=manager), \
+             patch("ellam_agents.browser_session.SharedBrowserBudget.defer", return_value=True) as defer, \
              patch("ellam_agents.browser_session._reveal_contact") as reveal, redirect_stdout(output):
             code = fetch("00000000-0000-0000-0000-000000000001", "https://divar.ir", url, True)
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output.getvalue()), {"status": "failed", "error_code": "BROWSER_RATE_LIMITED"})
+        defer.assert_called_once_with(7140)
         reveal.assert_not_called()
 
     def test_breadcrumb_requires_matching_ad_and_valid_category_routes(self):

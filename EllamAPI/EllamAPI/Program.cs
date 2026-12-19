@@ -21,7 +21,18 @@ var builder = WebApplication.CreateBuilder(args);
 // write to the .NET Runtime source, masking the original request exception and
 // resetting the Kestrel connection. Keep application diagnostics on stdout.
 builder.Logging.ClearProviders();
-builder.Logging.AddConsole();
+builder.Logging.AddJsonConsole(options => {
+    options.IncludeScopes = false;
+    options.UseUtcTimestamp = true;
+    options.TimestampFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
+});
+// Diagnostics generated below the app can contain SQL, query strings or credentials.
+foreach (var category in new[] { "Microsoft.EntityFrameworkCore", "Microsoft.AspNetCore.Hosting.Diagnostics",
+    "Microsoft.AspNetCore.Diagnostics", "Microsoft.AspNetCore.Authentication", "Microsoft.AspNetCore.Server.Kestrel",
+    "Microsoft.IdentityModel", "System.Net.Http.HttpClient" })
+    builder.Logging.AddFilter(category, LogLevel.None);
+builder.Services.AddSingleton<InfrastructureMonitor>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<InfrastructureMonitor>());
 // Uploads have their own bounded limit; other requests retain the smaller JSON limit.
 const long maxRequestBodyBytes = 1024 * 1024;
 const long maxUploadBodyBytes = 11 * 1024 * 1024;
@@ -36,7 +47,7 @@ if (!builder.Environment.IsDevelopment())
     builder.Services.Configure<ForwardedHeadersOptions>(options => {
         options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
         options.KnownProxies.Clear();
-        options.KnownNetworks.Clear();
+        options.KnownIPNetworks.Clear();
         foreach (var value in proxyAddresses.Distinct(StringComparer.OrdinalIgnoreCase))
             options.KnownProxies.Add(System.Net.IPAddress.Parse(value));
         options.ForwardLimit = 1;
@@ -68,6 +79,7 @@ builder.Services.AddDbContext<EllamDbContext>(options => options.UseSqlServer(co
 builder.Services.AddIdentityCore<IdentityUser>(options => { options.Password.RequiredLength = 12; options.Lockout.MaxFailedAccessAttempts = 5; options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15); options.Lockout.AllowedForNewUsers = true; }).AddRoles<IdentityRole>().AddEntityFrameworkStores<EllamDbContext>();
 builder.Services.AddScoped<ICampaignRepository, CampaignRepository>();
 builder.Services.AddScoped<CampaignCommands>();
+builder.Services.AddSingleton(ChannelTransport.Default);
 builder.Services.AddSingleton<IDeliveryProvider, SandboxDeliveryProvider>();
 builder.Services.AddScoped<CampaignSandboxDeliveryHandler>();
 builder.Services.AddScoped<CampaignQueries>();
@@ -76,6 +88,7 @@ builder.Services.AddScoped<ICatalogRepository, CatalogRepository>();
 builder.Services.AddScoped<IProductKnowledgeRepository, ProductKnowledgeRepository>();
 builder.Services.AddScoped<ProductKnowledgeService>();
 builder.Services.AddSingleton<AiSettingsStore>();
+builder.Services.AddSingleton<LocalEmbeddings>();
 builder.Services.AddScoped<SourceAccessStore>();
 builder.Services.AddScoped<ProductAiAnalyzer>();
 builder.Services.AddScoped<ProductQuestionGenerator>();
@@ -84,7 +97,10 @@ builder.Services.AddScoped<CatalogQueries>();
 builder.Services.AddScoped<IDiscoverySourceRepository, DiscoverySourceRepository>();
 builder.Services.AddScoped<DiscoverySourceCommands>();
 builder.Services.AddScoped<DiscoverySourceQueries>();
-builder.Services.AddScoped<IContactRepository, ContactRepository>();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<IContactRepository>(services => new ContactRepository(
+    services.GetRequiredService<EllamDbContext>(),
+    services.GetRequiredService<IHttpContextAccessor>().HttpContext?.User.FindFirstValue(ClaimTypes.NameIdentifier)));
 builder.Services.AddScoped<ContactCommands>();
 builder.Services.AddScoped<ContactQueries>();
 builder.Services.AddScoped<IContactPermissionRepository, ContactPermissionRepository>();
@@ -118,10 +134,12 @@ builder.Services.AddScoped<SalesTaskQueries>();
 builder.Services.AddScoped<IOpportunityRepository, OpportunityRepository>();
 builder.Services.AddScoped<OpportunityCommands>();
 builder.Services.AddScoped<OpportunityQueries>();
-builder.Services.AddSingleton<IDiscoveryPreview>(_ => new PythonDiscoveryPreview(builder.Configuration["Agent:PythonExecutable"] ?? "py", Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, "..", "agents"))));
+builder.Services.AddScoped<IStoredPages, StoredPages>();
+builder.Services.AddScoped<IDiscoveryPreview>(services => new PythonDiscoveryPreview(builder.Configuration["Agent:PythonExecutable"] ?? "py", Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, "..", "agents")),
+    (host, seconds, ct) => DomainRequestThrottle.RetryPolicyAsync(services.GetRequiredService<EllamDbContext>(), host, seconds, ct)));
 builder.Services.AddSingleton<BrowserSessions>();
 builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options => { options.TokenValidationParameters = new TokenValidationParameters { ValidateIssuer = true, ValidIssuer = issuer, ValidateAudience = true, ValidAudience = audience, ValidateIssuerSigningKey = true, IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)), ValidateLifetime = true, ClockSkew = TimeSpan.FromSeconds(30), RoleClaimType = ClaimTypes.Role }; options.Events = new JwtBearerEvents { OnMessageReceived = context => { if (string.IsNullOrEmpty(context.Token) && context.Request.Cookies.TryGetValue("ellam_access", out var token)) context.Token = token; return Task.CompletedTask; }, OnTokenValidated = async context => { var id = context.Principal?.FindFirstValue(JwtRegisteredClaimNames.Jti); var userId = context.Principal?.FindFirstValue(ClaimTypes.NameIdentifier); if (!Guid.TryParse(id, out var sessionId) || string.IsNullOrEmpty(userId)) { context.Fail("Invalid session."); return; } var db = context.HttpContext.RequestServices.GetRequiredService<EllamDbContext>(); var active = await db.AuthSessions.AsNoTracking().AnyAsync(s => s.Id == sessionId && s.UserId == userId && s.RevokedAt == null && s.ExpiresAt > DateTimeOffset.UtcNow); if (!active) { context.Fail("Session expired or revoked."); return; } var users = context.HttpContext.RequestServices.GetRequiredService<UserManager<IdentityUser>>(); var user = await users.FindByIdAsync(userId); if (user is null || await users.IsLockedOutAsync(user)) { context.Fail("Account unavailable."); return; } var currentRoles = await users.GetRolesAsync(user); var tokenRoles = context.Principal!.FindAll(ClaimTypes.Role).Select(c => c.Value); if (!currentRoles.Order().SequenceEqual(tokenRoles.Order())) context.Fail("Role membership changed."); } }; });
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options => { options.TokenValidationParameters = new TokenValidationParameters { ValidateIssuer = true, ValidIssuer = issuer, ValidateAudience = true, ValidAudience = audience, ValidateIssuerSigningKey = true, IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)), ValidateLifetime = true, ValidAlgorithms = [SecurityAlgorithms.HmacSha256], ClockSkew = TimeSpan.FromSeconds(30), RoleClaimType = ClaimTypes.Role }; options.Events = new JwtBearerEvents { OnMessageReceived = context => { if (string.IsNullOrEmpty(context.Token) && context.Request.Cookies.TryGetValue("ellam_access", out var token)) context.Token = token; return Task.CompletedTask; }, OnTokenValidated = async context => { var id = context.Principal?.FindFirstValue(JwtRegisteredClaimNames.Jti); var userId = context.Principal?.FindFirstValue(ClaimTypes.NameIdentifier); if (!Guid.TryParse(id, out var sessionId) || string.IsNullOrEmpty(userId)) { context.Fail("Invalid session."); return; } var db = context.HttpContext.RequestServices.GetRequiredService<EllamDbContext>(); var active = await db.AuthSessions.AsNoTracking().AnyAsync(s => s.Id == sessionId && s.UserId == userId && s.RevokedAt == null && s.ExpiresAt > DateTimeOffset.UtcNow); if (!active) { context.Fail("Session expired or revoked."); return; } var users = context.HttpContext.RequestServices.GetRequiredService<UserManager<IdentityUser>>(); var user = await users.FindByIdAsync(userId); if (user is null || await users.IsLockedOutAsync(user)) { context.Fail("Account unavailable."); return; } var currentRoles = await users.GetRolesAsync(user); var tokenRoles = context.Principal!.FindAll(ClaimTypes.Role).Select(c => c.Value); if (!currentRoles.Order().SequenceEqual(tokenRoles.Order())) context.Fail("Role membership changed."); } }; });
 builder.Services.AddAuthorization();
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy.WithOrigins(frontendOrigin).AllowAnyHeader().AllowAnyMethod().AllowCredentials()));
 // Partition by the transport peer, never by an untrusted forwarding header. If
@@ -129,6 +147,7 @@ builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy.Wi
 // otherwise shares the proxy's address. This limiter is per application process.
 builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = (context, _) => { context.HttpContext.Response.Headers.RetryAfter = "60"; return ValueTask.CompletedTask; };
     foreach (var (policy, limit) in new[] { ("visitor", 90), ("channel-hook", 300) })
         options.AddPolicy(policy, context => RateLimitPartition.GetFixedWindowLimiter(
             context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
@@ -151,6 +170,7 @@ if (!app.Environment.IsDevelopment())
     if (!OperatingSystem.IsWindows())
         throw new InvalidOperationException("Production AI secrets require Windows DPAPI on this deployment.");
 }
+InfrastructureMonitor.Install(app);
 app.Use(async (context, next) => {
     var path = context.Request.Path.Value ?? "";
     var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -206,16 +226,10 @@ app.Use(async (context, next) => {
         await context.Response.WriteAsJsonAsync(new { error = "HTTPS is required." });
         return;
     }
-    if (context.Request.Path.StartsWithSegments("/api")) {
-        // API responses may contain contacts, session details or business data.
-        // Apply even to errors and prevent later middleware from relaxing it.
-        context.Response.OnStarting(() => { context.Response.Headers.CacheControl = "no-store"; return Task.CompletedTask; });
-    }
     await next();
 });
 app.UseCors(); app.UseRateLimiter();
-app.Use(async (context, next) => { try { await next(); } catch (DbUpdateConcurrencyException) { if (context.Response.HasStarted) throw; context.Response.Clear(); context.Response.StatusCode = StatusCodes.Status409Conflict; await context.Response.WriteAsJsonAsync(new { error = "اطلاعات همزمان تغییر کرده است؛ صفحه را تازه کنید." }); } });
-app.Use(async (context, next) => { if ((context.Request.Cookies.ContainsKey("ellam_access") || context.Request.Path == "/api/v1/auth/login") && !HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method) && !HttpMethods.IsOptions(context.Request.Method) && !string.Equals(context.Request.Headers.Origin.ToString(), frontendOrigin, StringComparison.OrdinalIgnoreCase)) { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; } await next(); });
+app.Use(async (context, next) => { if ((context.Request.Cookies.ContainsKey("ellam_access") || context.Request.Path.StartsWithSegments("/api/v1/auth/login")) && !HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method) && !HttpMethods.IsOptions(context.Request.Method) && !string.Equals(context.Request.Headers.Origin.ToString(), frontendOrigin, StringComparison.OrdinalIgnoreCase)) { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; } await next(); });
 app.UseAuthentication(); app.UseAuthorization();
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/health/live", () => Results.Ok(new { status = "ok" }));
@@ -242,6 +256,7 @@ app.MapCampaignEndpoints();
 app.MapCommunicationEndpoints();
 app.MapCatalogEndpoints();
 app.MapKnowledgeDocumentEndpoints();
+app.MapKnowledgeRetrieval();
 app.MapKnowledgeFileEndpoints();
 app.MapAiSettingsEndpoints();
 app.MapWorkspaceSettingsEndpoints();
@@ -254,9 +269,9 @@ app.MapBusinessCategoryEndpoints();
 app.MapContactEndpoints();
 app.MapContactPermissionEndpoints();
 app.MapCustomerSegmentEndpoints();
-app.MapMarketStudyEndpoints();
 app.MapPagedListEndpoints();
 app.MapJobMonitoringEndpoints();
+app.MapWorkspaceViews();
 app.MapSalesTaskEndpoints();
 app.MapOpportunityEndpoints();
 app.MapReportEndpoints();

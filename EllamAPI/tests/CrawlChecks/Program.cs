@@ -42,12 +42,31 @@ var withProfileLinks = broad with { ProfileLinkValues = new() { ["detail_link"] 
 var profileFrontier = CrawlHandler.SelectFrontier(withProfileLinks, "https://example.com/", new HashSet<string>(), 1);
 if (profileFrontier.Count != 1 || profileFrontier[0] != "https://example.com/doctor/1") throw new Exception("Profile link prioritization or origin check failed.");
 
+var sqlServer = args.Contains("--localdb") ? @"(localdb)\MSSQLLocalDB" : "localhost";
+args = args.Where(a => a != "--localdb").ToArray();
+// All fixture fetches are in-memory. Policy and persistent cooldown checks are separate.
+var fixtureConfig = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> {
+    ["Crawl:RequestIntervalSeconds"] = "0"
+}).Build();
+CrawlHandler Handler(EllamDbContext context, IDiscoveryPreview preview) => new(context,preview,fixtureConfig);
 var database = "EllamCrawlTest_" + Guid.NewGuid().ToString("N");
-var connection = $"Server=localhost;Database={database};Trusted_Connection=True;TrustServerCertificate=True";
+var connection = $"Server={sqlServer};Database={database};Trusted_Connection=True;TrustServerCertificate=True";
 try
 {
     await using var db = new EllamDbContext(new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer(connection).Options);
     await db.Database.MigrateAsync();
+    await DomainRequestThrottle.RetryPolicyAsync(db, "DEFER.example.", 900, default);
+    await using (var restarted = new EllamDbContext(new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer(connection).Options))
+    {
+        await DomainRequestThrottle.RetryPolicyAsync(restarted, "defer.example", 1, default);
+        await DomainRequestThrottle.RetryPolicyAsync(restarted, "other.example", null, default);
+        try {
+            await DomainRequestThrottle.RetryPolicyAsync(restarted, "defer.example", null, default);
+            throw new Exception("Lost Retry-After across sessions.");
+        } catch (DiscoveryPreviewException e) when (e.FailureCode == "SOURCE_RETRY_AFTER") { }
+        var hold = await restarted.CrawlDomainThrottles.SingleAsync();
+        if (hold.NextAllowedAt < DateTimeOffset.UtcNow.AddMinutes(10)) throw new Exception("A shorter retry replaced the existing delay.");
+    }
     // Reproduce concurrent crawls that discover different, previously unseen
     // businesses while their SERIALIZABLE checkpoint transactions overlap.
     var concurrentSources = new[] {
@@ -85,11 +104,11 @@ try
     await db.SaveChangesAsync();
     var run = new CrawlRun { SourceId = source.Id, SourceRevision = source.Revision, MaxPages = 3, MaxDepth = 2 };
     var queue = new SqlJobQueue(db);
-    run.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, run.Id.ToString("N"), run.Id.ToString("D"), DateTimeOffset.UtcNow);
+    run.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, run.Id.ToString("N"), run.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(run); db.CrawlPages.Add(new CrawlPage { RunId = run.Id, Url = source.BaseUrl, UrlHash = CrawlHandler.Hash(source.BaseUrl), Depth = 0 }); await db.SaveChangesAsync();
     var lease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("No job lease.");
     var fake = new FixturePreview();
-    var handler = new CrawlHandler(db, fake);
+    var handler = Handler(db, fake);
     var result = await handler.HandleAsync(lease, default);
     if (result.Failure is not null) throw new Exception("Crawl handler failed.");
     db.ChangeTracker.Clear();
@@ -123,14 +142,14 @@ try
     db.DiscoverySources.Add(secureSource);
     db.SourceAccessSettings.Add(new SourceAccessSetting { SourceId = secureSource.Id, Mode = "BearerToken" });
     var secureRun = new CrawlRun { SourceId = secureSource.Id, SourceRevision = secureSource.Revision, MaxPages = 1, MaxDepth = 0 };
-    secureRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, secureRun.Id.ToString("N"), secureRun.Id.ToString("D"), DateTimeOffset.UtcNow);
+    secureRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, secureRun.Id.ToString("N"), secureRun.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(secureRun);
     db.CrawlPages.Add(new CrawlPage { RunId = secureRun.Id, Url = secureSource.BaseUrl, UrlHash = CrawlHandler.Hash(secureSource.BaseUrl) });
     await db.SaveChangesAsync();
     var secureLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Authenticated fixture lease missing.");
     var fetchCalled = false;
     var forbiddenFetch = new FixturePreview(beforeReturn: () => { fetchCalled = true; return Task.CompletedTask; });
-    var secureResult = await new CrawlHandler(db, forbiddenFetch).HandleAsync(secureLease, default);
+    var secureResult = await Handler(db, forbiddenFetch).HandleAsync(secureLease, default);
     db.ChangeTracker.Clear();
     var secureSaved = await db.CrawlRuns.SingleAsync(x => x.Id == secureRun.Id);
     if (secureResult.Failure is not null || fetchCalled || secureSaved.Status != "Stopped" || secureSaved.StopReason != "SOURCE_ACCESS_CHANGED" || secureSaved.CompletedAt is null || secureSaved.ProcessedPages != 0 || !await db.CrawlPages.AnyAsync(x => x.RunId == secureRun.Id && !x.Processed) || await db.IndexedSourcePages.AnyAsync(x => x.LastRunId == secureRun.Id))
@@ -139,12 +158,12 @@ try
     async Task<(CrawlRun, JobLease)> NewRun()
     {
         var next = new CrawlRun { SourceId = source.Id, SourceRevision = source.Revision, MaxPages = 3, MaxDepth = 2 };
-        next.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, next.Id.ToString("N"), next.Id.ToString("D"), DateTimeOffset.UtcNow);
+        next.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, next.Id.ToString("N"), next.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
         db.CrawlRuns.Add(next); db.CrawlPages.Add(new CrawlPage { RunId = next.Id, Url = source.BaseUrl, UrlHash = CrawlHandler.Hash(source.BaseUrl) }); await db.SaveChangesAsync();
-        return (next, (await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true))!);
+        return (next, await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Test run was not claimable."));
     }
     var (interrupted, oldLease) = await NewRun();
-    try { await new CrawlHandler(db, new FixturePreview(abortOnDetail: true)).HandleAsync(oldLease, default); throw new Exception("Cancellation did not interrupt crawl."); }
+    try { await Handler(db, new FixturePreview(abortOnDetail: true)).HandleAsync(oldLease, default); throw new Exception("Cancellation did not interrupt crawl."); }
     catch (OperationCanceledException) { }
     db.ChangeTracker.Clear();
     if (await db.CrawlPages.CountAsync(x => x.RunId == interrupted.Id && x.Processed) != 1) throw new Exception("Checkpoint before interruption not preserved.");
@@ -153,7 +172,7 @@ try
     await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE [QueuedJobs] SET [AvailableAt]=DATEADD(second,-1,SYSDATETIMEOFFSET()) WHERE [Id]={oldLease.Id}");
     var recoveredLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Recovery lease missing.");
     if (await queue.CompleteAsync(oldLease)) throw new Exception("Stale lease completed recovered job.");
-    await new CrawlHandler(db, new FixturePreview()).HandleAsync(recoveredLease, default);
+    await Handler(db, new FixturePreview()).HandleAsync(recoveredLease, default);
     db.ChangeTracker.Clear();
     var resumed = await db.CrawlRuns.SingleAsync(x => x.Id == interrupted.Id);
     if (resumed.Status != "Completed" || resumed.ProcessedPages != 2 || await db.Organizations.CountAsync() != 1) throw new Exception("Restart recovery or deduplication failed.");
@@ -162,7 +181,12 @@ try
     var enriched = await db.Organizations.SingleAsync();
     if (enriched.Address != "User-edited address" || enriched.Website != "https://fixture.example/") throw new Exception("Recrawl did not preserve manual data and fill missing website.");
     enriched.Website = null; enriched.City = ""; await db.SaveChangesAsync(); db.ChangeTracker.Clear();
-    var refreshed = await OrganizationRefreshEndpoint.Handle(enriched.Id, db, new FixturePreview(), default);
+    var localPages = new StoredPages(db, fixtureConfig);
+    var snapshot = await localPages.Read(source.Id, enriched.SourceUrl, default);
+    if (snapshot.Observation.BusinessName != enriched.Name) throw new Exception("Crawler snapshot mismatch.");
+    try { await localPages.Read(Guid.NewGuid(), enriched.SourceUrl, default); throw new Exception("Wrong source accepted."); }
+    catch (DiscoveryPreviewException) { }
+    var refreshed = await OrganizationRefreshEndpoint.Handle(enriched.Id, db, localPages, default);
     if (refreshed is not IStatusCodeHttpResult { StatusCode: 200 }) throw new Exception("Direct refresh failed.");
     db.ChangeTracker.Clear(); var direct = await db.Organizations.SingleAsync();
     if (direct.Address != "User-edited address" || direct.Website != "https://fixture.example/" || direct.City != "Fixture city") throw new Exception("Direct refresh lost manual data or failed to fill missing fields.");
@@ -190,16 +214,16 @@ try
     if (!await queue.CompleteAsync(recoveredLease)) throw new Exception("Could not complete recovered job.");
     var (suspended, suspensionLease) = await NewRun();
     var suspendPreview = new FixturePreview(beforeReturn: async () => { await using var other = new EllamDbContext(new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer(connection).Options); var current = await other.DiscoverySources.SingleAsync(x => x.Id == source.Id); current.Status = SourceReviewStatus.Suspended; current.Revision++; await other.SaveChangesAsync(); });
-    await new CrawlHandler(db, suspendPreview).HandleAsync(suspensionLease, default);
+    await Handler(db, suspendPreview).HandleAsync(suspensionLease, default);
     db.ChangeTracker.Clear();
     if ((await db.CrawlRuns.SingleAsync(x => x.Id == suspended.Id)).Status != "Stopped" || await db.Organizations.CountAsync() != 1) throw new Exception("Suspended source accepted a result.");
     var iran = new DiscoverySource { Name = "Iran fixture", BaseUrl = "https://iran-tejarat.com/", Status = SourceReviewStatus.Approved };
     db.DiscoverySources.Add(iran); await db.SaveChangesAsync();
     var iranRun = new CrawlRun { SourceId = iran.Id, SourceRevision = iran.Revision, MaxPages = 2, MaxDepth = 1 };
-    iranRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, iranRun.Id.ToString("N"), iranRun.Id.ToString("D"), DateTimeOffset.UtcNow);
+    iranRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, iranRun.Id.ToString("N"), iranRun.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(iranRun); db.CrawlPages.Add(new CrawlPage { RunId = iranRun.Id, Url = iran.BaseUrl, UrlHash = CrawlHandler.Hash(iran.BaseUrl) }); await db.SaveChangesAsync();
     var iranLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Iran job was not claimed.");
-    await new CrawlHandler(db, new IranFixturePreview()).HandleAsync(iranLease, default);
+    await Handler(db, new IranFixturePreview()).HandleAsync(iranLease, default);
     db.ChangeTracker.Clear();
     if (!await db.Organizations.AnyAsync(x => x.SourceId == iran.Id && x.SourceUrl == "https://iran-tejarat.com/Ads1813/2650029.html")) throw new Exception("Iran advertisement not prioritized and persisted.");
     if (!await queue.CompleteAsync(iranLease)) throw new Exception("Could not complete Iran fixture.");
@@ -208,12 +232,12 @@ try
     db.DiscoverySources.Add(asnaf); db.BusinessCategories.AddRange(c1, c2); await db.SaveChangesAsync();
     db.SourceCategories.AddRange(new SourceCategory { SourceId = asnaf.Id, CategoryId = c1.Id, Name = c1.Name, CategoryUrl = "https://asnafyab.ir/job/list/1", EvidenceUrl = asnaf.BaseUrl }, new SourceCategory { SourceId = asnaf.Id, CategoryId = c2.Id, Name = c2.Name, CategoryUrl = "https://asnafyab.ir/job/list/2", EvidenceUrl = asnaf.BaseUrl });
     var asnafRun = new CrawlRun { SourceId = asnaf.Id, SourceRevision = asnaf.Revision, MaxPages = 4, MaxDepth = 1 };
-    asnafRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, asnafRun.Id.ToString("N"), asnafRun.Id.ToString("D"), DateTimeOffset.UtcNow);
+    asnafRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, asnafRun.Id.ToString("N"), asnafRun.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(asnafRun);
     foreach (var listing in new[] { "https://asnafyab.ir/job/list/1", "https://asnafyab.ir/job/list/2" }) db.CrawlPages.Add(new CrawlPage { RunId = asnafRun.Id, Url = listing, UrlHash = CrawlHandler.Hash(listing), Depth = 0 });
     await db.SaveChangesAsync();
     var asnafLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Asnaf job was not claimed.");
-    await new CrawlHandler(db, new AsnafCategoryFixturePreview()).HandleAsync(asnafLease, default);
+    await Handler(db, new AsnafCategoryFixturePreview()).HandleAsync(asnafLease, default);
     db.ChangeTracker.Clear();
     var categorized = await db.Organizations.SingleAsync(x => x.SourceUrl == "https://asnafyab.ir/111");
     var ambiguous = await db.Organizations.SingleAsync(x => x.SourceUrl == "https://asnafyab.ir/222");
@@ -221,7 +245,7 @@ try
     if (!await queue.CompleteAsync(asnafLease)) throw new Exception("Could not complete Asnaf fixture.");
     var firstSourceCategory = await db.SourceCategories.SingleAsync(x => x.SourceId == asnaf.Id && x.CategoryId == c1.Id);
     var conflictRun = new CrawlRun { SourceId = asnaf.Id, SourceRevision = asnaf.Revision, MaxPages = 4, MaxDepth = 1 };
-    conflictRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, conflictRun.Id.ToString("N"), conflictRun.Id.ToString("D"), DateTimeOffset.UtcNow);
+    conflictRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, conflictRun.Id.ToString("N"), conflictRun.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(conflictRun);
     db.CrawlPages.Add(new CrawlPage { RunId = conflictRun.Id, Url = "https://asnafyab.ir/job/list/2", UrlHash = CrawlHandler.Hash("https://asnafyab.ir/job/list/2") });
     foreach (var target in new[] { "333", "444" }) {
@@ -231,7 +255,7 @@ try
     }
     await db.SaveChangesAsync();
     var conflictLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Conflict job was not claimed.");
-    await new CrawlHandler(db, new AsnafLaterConflictPreview()).HandleAsync(conflictLease, default);
+    await Handler(db, new AsnafLaterConflictPreview()).HandleAsync(conflictLease, default);
     db.ChangeTracker.Clear();
     var automatic = await db.Organizations.SingleAsync(x => x.SourceUrl == "https://asnafyab.ir/333");
     var manual = await db.Organizations.SingleAsync(x => x.SourceUrl == "https://asnafyab.ir/444");
@@ -239,7 +263,7 @@ try
     if (manual.CategoryId != c1.Id || manual.Category != c1.Name) throw new Exception("Conflicting later evidence overwrote a manual category.");
     if (!await queue.CompleteAsync(conflictLease)) throw new Exception("Could not complete conflict fixture.");
     var ongoing = new CrawlRun { SourceId = asnaf.Id, SourceRevision = asnaf.Revision, Status = "Running", MaxPages = 20, MaxDepth = 1 };
-    ongoing.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, ongoing.Id.ToString("N"), ongoing.Id.ToString("D"), DateTimeOffset.UtcNow);
+    ongoing.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, ongoing.Id.ToString("N"), ongoing.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(ongoing);
     const string backlogUrl = "https://asnafyab.ir/555";
     db.Organizations.Add(new Organization { Name = "backlog", SourceId = asnaf.Id, SourceUrl = backlogUrl });
@@ -247,7 +271,7 @@ try
     foreach (var i in Enumerable.Range(1, 11)) { var target = $"https://asnafyab.ir/job/list/{1000 + i}"; db.CrawlPages.Add(new CrawlPage { RunId = ongoing.Id, Url = target, UrlHash = CrawlHandler.Hash(target), Depth = 1 }); }
     await db.SaveChangesAsync();
     var ongoingLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Ongoing job was not claimed.");
-    var yieldedOngoing = await new CrawlHandler(db, new AsnafLaterConflictPreview()).HandleAsync(ongoingLease, default);
+    var yieldedOngoing = await Handler(db, new AsnafLaterConflictPreview()).HandleAsync(ongoingLease, default);
     db.ChangeTracker.Clear();
     var backlog = await db.Organizations.SingleAsync(x => x.SourceUrl == backlogUrl);
     if (!yieldedOngoing.Yielded || backlog.CategoryId != c1.Id || backlog.AutoCategorySourceId != firstSourceCategory.Id || !(await db.CrawlPages.AnyAsync(x => x.RunId == ongoing.Id && !x.Processed))) throw new Exception("Ongoing crawl did not apply existing category evidence before completion.");
@@ -257,7 +281,7 @@ try
     async Task<(CrawlRun, JobLease)> NewSitemapRun(bool optional)
     {
         var item = new CrawlRun { SourceId = fullSource.Id, SourceRevision = fullSource.Revision, MaxPages = 0 };
-        item.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, item.Id.ToString("N"), item.Id.ToString("D"), DateTimeOffset.UtcNow);
+        item.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, item.Id.ToString("N"), item.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
         db.CrawlRuns.Add(item); db.CrawlPages.Add(new CrawlPage { RunId = item.Id, Url = fullSource.BaseUrl, UrlHash = CrawlHandler.Hash(fullSource.BaseUrl) });
         db.CrawlSitemaps.Add(new CrawlSitemap { RunId = item.Id, Url = "https://example.com/sitemap.xml", UrlHash = CrawlHandler.Hash("https://example.com/sitemap.xml"), OptionalProbe = optional });
         await db.SaveChangesAsync();
@@ -266,7 +290,7 @@ try
     foreach (var code in new[] { 301, 404, 403, 429 })
     {
         var (item, sitemapLease) = await NewSitemapRun(true);
-        try { await new CrawlHandler(db, new SitemapFixturePreview(code)).HandleAsync(sitemapLease, default); } catch (OperationCanceledException) when (code is 301 or 404) { }
+        try { await Handler(db, new SitemapFixturePreview(code)).HandleAsync(sitemapLease, default); } catch (OperationCanceledException) when (code is 301 or 404) { }
         db.ChangeTracker.Clear();
         var state = await db.CrawlRuns.SingleAsync(x => x.Id == item.Id);
         var map = await db.CrawlSitemaps.SingleAsync(x => x.RunId == item.Id);
@@ -274,32 +298,32 @@ try
         if (!await queue.CompleteAsync(sitemapLease)) throw new Exception("Sitemap fixture completion failed.");
     }
     var (invalidOptionalRun, invalidOptionalLease) = await NewSitemapRun(true);
-    try { await new CrawlHandler(db, new SitemapFixturePreview(failure: "SITEMAP_INVALID_OR_UNAVAILABLE")).HandleAsync(invalidOptionalLease, default); } catch (OperationCanceledException) { }
+    try { await Handler(db, new SitemapFixturePreview(failure: "SITEMAP_INVALID_OR_UNAVAILABLE")).HandleAsync(invalidOptionalLease, default); } catch (OperationCanceledException) { }
     db.ChangeTracker.Clear();
     var invalidOptionalState = await db.CrawlRuns.SingleAsync(x => x.Id == invalidOptionalRun.Id);
     if (invalidOptionalState.Status == "Stopped" || invalidOptionalState.StopReason != "SITEMAP_COVERAGE_INCOMPLETE" || !await db.CrawlSitemaps.AnyAsync(x => x.RunId == invalidOptionalRun.Id && x.Completed)) throw new Exception("Optional invalid sitemap did not continue with incomplete coverage.");
     if (!await queue.CompleteAsync(invalidOptionalLease)) throw new Exception("Optional invalid sitemap fixture completion failed.");
     var (optionalParentRun, optionalParentLease) = await NewSitemapRun(true);
-    try { await new CrawlHandler(db, new SitemapFixturePreview(interruptSecondBatch: true)).HandleAsync(optionalParentLease, default); } catch (OperationCanceledException) { }
+    try { await Handler(db, new SitemapFixturePreview(interruptSecondBatch: true)).HandleAsync(optionalParentLease, default); } catch (OperationCanceledException) { }
     db.ChangeTracker.Clear();
     if (!await db.CrawlSitemaps.AnyAsync(x => x.RunId == optionalParentRun.Id && x.Url.EndsWith("child.xml") && x.OptionalProbe)) throw new Exception("Optional sitemap descendants lost their provenance.");
     if (!await queue.CompleteAsync(optionalParentLease)) throw new Exception("Optional child fixture completion failed.");
     var incomplete = new CrawlRun { SourceId = fullSource.Id, SourceRevision = fullSource.Revision, MaxPages = 0, FailedPages = 1 };
-    incomplete.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, incomplete.Id.ToString("N"), incomplete.Id.ToString("D"), DateTimeOffset.UtcNow);
+    incomplete.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, incomplete.Id.ToString("N"), incomplete.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(incomplete); await db.SaveChangesAsync();
     var incompleteLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Incomplete lease missing.");
-    await new CrawlHandler(db, new SitemapFixturePreview()).HandleAsync(incompleteLease, default);
+    await Handler(db, new SitemapFixturePreview()).HandleAsync(incompleteLease, default);
     db.ChangeTracker.Clear();
     var incompleteState = await db.CrawlRuns.SingleAsync(x => x.Id == incomplete.Id);
     if (incompleteState.Status != "Stopped" || incompleteState.StopReason != "PAGE_COVERAGE_INCOMPLETE") throw new Exception("Failed pages were reported as complete.");
     if (!await queue.CompleteAsync(incompleteLease)) throw new Exception("Incomplete fixture completion failed.");
     var (explicitRedirectRun, explicitRedirectLease) = await NewSitemapRun(false);
-    await new CrawlHandler(db, new SitemapFixturePreview(301)).HandleAsync(explicitRedirectLease, default);
+    await Handler(db, new SitemapFixturePreview(301)).HandleAsync(explicitRedirectLease, default);
     db.ChangeTracker.Clear();
     if ((await db.CrawlRuns.SingleAsync(x => x.Id == explicitRedirectRun.Id)).StopReason != "SITEMAP_HTTP_301") throw new Exception("Explicit sitemap redirect was silently ignored.");
     if (!await queue.CompleteAsync(explicitRedirectLease)) throw new Exception("Explicit sitemap fixture completion failed.");
     var (sitemapRun, firstSitemapLease) = await NewSitemapRun(false);
-    try { await new CrawlHandler(db, new SitemapFixturePreview(interruptSecondBatch: true)).HandleAsync(firstSitemapLease, default); throw new Exception("Sitemap checkpoint was not interrupted."); } catch (OperationCanceledException) { }
+    try { await Handler(db, new SitemapFixturePreview(interruptSecondBatch: true)).HandleAsync(firstSitemapLease, default); throw new Exception("Sitemap checkpoint was not interrupted."); } catch (OperationCanceledException) { }
     db.ChangeTracker.Clear();
     var checkpoint = await db.CrawlSitemaps.SingleAsync(x => x.RunId == sitemapRun.Id && x.Url.EndsWith("sitemap.xml"));
     if (checkpoint.Offset != 1 || checkpoint.DocumentSha256 != new string('a', 64) || await db.CrawlSitemaps.CountAsync(x => x.RunId == sitemapRun.Id) != 2) throw new Exception("Sitemap checkpoint was not persisted atomically.");
@@ -307,13 +331,13 @@ try
     _ = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true);
     await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE [QueuedJobs] SET [AvailableAt]=DATEADD(second,-1,SYSDATETIMEOFFSET()) WHERE [Id]={firstSitemapLease.Id}");
     var resumedSitemapLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Sitemap recovery lease missing.");
-    try { await new CrawlHandler(db, new SitemapFixturePreview()).HandleAsync(resumedSitemapLease, default); throw new Exception("HTML fixture should interrupt."); } catch (OperationCanceledException) { }
+    try { await Handler(db, new SitemapFixturePreview()).HandleAsync(resumedSitemapLease, default); throw new Exception("HTML fixture should interrupt."); } catch (OperationCanceledException) { }
     db.ChangeTracker.Clear();
     if (await db.CrawlSitemaps.CountAsync(x => x.RunId == sitemapRun.Id && x.Completed) != 2 || !await db.CrawlPages.AnyAsync(x => x.RunId == sitemapRun.Id && x.Url == "https://example.com/from-sitemap") || await db.CrawlPages.AnyAsync(x => x.RunId == sitemapRun.Id && x.Url.Contains("outside.example"))) throw new Exception("Sitemap recovery, nested index, or scope failed.");
     if (!await queue.CompleteAsync(resumedSitemapLease)) throw new Exception("Sitemap recovery completion failed.");
     var (changedRun, changedLease) = await NewSitemapRun(false);
-    try { await new CrawlHandler(db, new SitemapFixturePreview(interruptSecondBatch: true)).HandleAsync(changedLease, default); } catch (OperationCanceledException) { }
-    await new CrawlHandler(db, new SitemapFixturePreview(changed: true)).HandleAsync(changedLease, default);
+    try { await Handler(db, new SitemapFixturePreview(interruptSecondBatch: true)).HandleAsync(changedLease, default); } catch (OperationCanceledException) { }
+    await Handler(db, new SitemapFixturePreview(changed: true)).HandleAsync(changedLease, default);
     db.ChangeTracker.Clear();
     var changedState = await db.CrawlRuns.SingleAsync(x => x.Id == changedRun.Id);
     if (changedState.Status != "Stopped" || changedState.StopReason != "SITEMAP_CHANGED_OR_INVALID") throw new Exception("Changed sitemap did not stop safely.");
@@ -321,7 +345,7 @@ try
     foreach (var action in new[] { "pause", "cancel" })
     {
         var controlled = new CrawlRun { SourceId = fullSource.Id, SourceRevision = fullSource.Revision, MaxPages = 1 };
-        controlled.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, controlled.Id.ToString("N"), controlled.Id.ToString("D"), DateTimeOffset.UtcNow);
+        controlled.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, controlled.Id.ToString("N"), controlled.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
         db.CrawlRuns.Add(controlled); db.CrawlPages.Add(new CrawlPage { RunId = controlled.Id, Url = fullSource.BaseUrl, UrlHash = CrawlHandler.Hash(fullSource.BaseUrl) }); await db.SaveChangesAsync();
         var controlledLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Controlled lease missing.");
         var duringFetch = new FixturePreview(beforeReturn: async () => {
@@ -329,7 +353,7 @@ try
             var response = await CrawlEndpoints.Control(fullSource.Id, controlled.Id, action, controlDb, default);
             if (response is not IStatusCodeHttpResult { StatusCode: 200 }) throw new Exception("Control request failed.");
         });
-        await new CrawlHandler(db, duringFetch).HandleAsync(controlledLease, default);
+        await Handler(db, duringFetch).HandleAsync(controlledLease, default);
         db.ChangeTracker.Clear();
         var controlState = await db.CrawlRuns.SingleAsync(x => x.Id == controlled.Id);
         if (controlState.Status != (action == "pause" ? "Paused" : "Cancelled") || await db.CrawlPages.AnyAsync(x => x.RunId == controlled.Id && x.Processed) || await db.IndexedSourcePages.AnyAsync(x => x.LastRunId == controlled.Id) || await queue.CompleteAsync(controlledLease)) throw new Exception("Control did not fence the in-flight response.");
@@ -355,7 +379,7 @@ try
     // frontier exists and source and access revisions still match.
     {
         var recovered = new CrawlRun { SourceId = fullSource.Id, SourceRevision = fullSource.Revision, Status = "Running", MaxPages = 0 };
-        recovered.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, recovered.Id.ToString("N"), recovered.Id.ToString("D"), DateTimeOffset.UtcNow);
+        recovered.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, recovered.Id.ToString("N"), recovered.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
         db.CrawlRuns.Add(recovered); db.CrawlPages.Add(new CrawlPage { RunId = recovered.Id, Url = fullSource.BaseUrl, UrlHash = CrawlHandler.Hash(fullSource.BaseUrl) }); await db.SaveChangesAsync();
         var recoveryOldLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Recovery fixture lease missing.");
         if (!await queue.FailAsync(recoveryOldLease, JobFailure.UnknownOutcome, "HANDLER_EXCEPTION", 5)) throw new Exception("Recovery fixture fail failed.");
@@ -380,10 +404,10 @@ try
     foreach (var code in new[] { 403, 429 })
     {
         var blockedRun = new CrawlRun { SourceId = fullSource.Id, SourceRevision = fullSource.Revision, MaxPages = 0, MaxDepth = 0 };
-        blockedRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, blockedRun.Id.ToString("N"), blockedRun.Id.ToString("D"), DateTimeOffset.UtcNow);
+        blockedRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, blockedRun.Id.ToString("N"), blockedRun.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
         db.CrawlRuns.Add(blockedRun); db.CrawlPages.Add(new CrawlPage { RunId = blockedRun.Id, Url = fullSource.BaseUrl, UrlHash = CrawlHandler.Hash(fullSource.BaseUrl) }); await db.SaveChangesAsync();
         var blockedLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Blocked crawl lease missing.");
-        await new CrawlHandler(db, new BlockedFixturePreview(code)).HandleAsync(blockedLease, default);
+        await Handler(db, new BlockedFixturePreview(code)).HandleAsync(blockedLease, default);
         db.ChangeTracker.Clear();
         var blocked = await db.CrawlRuns.SingleAsync(x => x.Id == blockedRun.Id);
         if (blocked.Status != "Stopped" || blocked.StopReason != $"HTTP_{code}" || blocked.ProcessedPages != 1 || blocked.FailedPages != 1 || await db.IndexedSourcePages.AnyAsync(x => x.LastRunId == blockedRun.Id)) throw new Exception("Blocked request counted incorrectly or indexed as successful.");
@@ -395,13 +419,13 @@ try
         var fixtureSource = new DiscoverySource { Name = "Structured fixture", BaseUrl = "https://avval.ir/", Status = SourceReviewStatus.Approved };
         db.DiscoverySources.Add(fixtureSource);
         var fixtureRun = new CrawlRun { SourceId = fixtureSource.Id, SourceRevision = fixtureSource.Revision, MaxPages = 1, MaxDepth = 0 };
-        fixtureRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, fixtureRun.Id.ToString("N"), fixtureRun.Id.ToString("D"), DateTimeOffset.UtcNow);
+        fixtureRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, fixtureRun.Id.ToString("N"), fixtureRun.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
         db.CrawlRuns.Add(fixtureRun);
         db.CrawlPages.Add(new CrawlPage { RunId = fixtureRun.Id, Url = fixture.SourceUrl, UrlHash = CrawlHandler.Hash(fixture.SourceUrl) });
         await db.SaveChangesAsync();
         var fixtureLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Fixture lease missing.");
         if (fixtureLease.Id != fixtureRun.JobId) throw new Exception("Wrong fixture job claimed.");
-        await new CrawlHandler(db, new ObservationFixturePreview(fixture)).HandleAsync(fixtureLease, default);
+        await Handler(db, new ObservationFixturePreview(fixture)).HandleAsync(fixtureLease, default);
         db.ChangeTracker.Clear();
         var saved = await db.Organizations.SingleAsync(x => x.SourceId == fixtureSource.Id);
         if (string.IsNullOrWhiteSpace(saved.Address) || await db.OrganizationPhones.CountAsync(x => x.OrganizationId == saved.Id) < 2) throw new Exception("Structured fixture was not saved with its address and phones.");
@@ -409,26 +433,50 @@ try
         if (!await queue.CompleteAsync(fixtureLease)) throw new Exception("Could not finish structured fixture.");
         Console.WriteLine("Extracted structured fixture saved to temporary SQL database with address, multiple phones and category evidence.");
     }
+    var segment = new CustomerSegment {Name="Fixture group", UpdatedBy="fixture"};
+    var reviewSource = new DiscoverySource {Name="Review source",BaseUrl="https://review.example/",Status=SourceReviewStatus.Approved};
+    db.CustomerSegments.Add(segment);
+    db.DiscoverySources.Add(reviewSource);
+    var reviewRun = new CrawlRun { SourceId=reviewSource.Id, SourceRevision=1, MaxPages=1, MaxDepth=0 };
+    reviewRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind,reviewRun.Id.ToString("N"),reviewRun.Id.ToString(),DateTimeOffset.UtcNow.AddSeconds(-1));
+    db.CrawlRuns.Add(reviewRun);
+    db.CrawlPages.Add(new CrawlPage {RunId=reviewRun.Id,Url=reviewSource.BaseUrl,UrlHash=CrawlHandler.Hash(reviewSource.BaseUrl)});
+    await db.SaveChangesAsync();
+    await db.Database.ExecuteSqlInterpolatedAsync($"INSERT DiscoveryPlans VALUES ({reviewRun.Id},{segment.Id},1,'fixture')");
+    var reviewLease = await queue.ClaimAsync(CrawlHandler.Kind,TimeSpan.FromSeconds(120),true) ?? throw new Exception("No review lease.");
+    var detail = new PreviewObservation(reviewSource.BaseUrl,"Review",["02112345678","02187654321"],"School","unknown","unknown",
+        IsBusinessDetail:true,BusinessName:"Review",ImageUrls:["https://review.example/image.png","javascript:invalid"],
+        PhoneEvidence:[new("02112345678","tel")],CategoryEvidence:[new("School","breadcrumb")]);
+    await Handler(db,new ObservationFixturePreview(detail)).HandleAsync(reviewLease,default);
+    var payload = await db.Database.SqlQuery<string>($"SELECT Payload AS [Value] FROM DiscoveryCandidates WHERE RunId={reviewRun.Id} AND Decision IS NULL").SingleAsync();
+    using var json = System.Text.Json.JsonDocument.Parse(payload);
+    var evidence = json.RootElement.GetProperty("Evidence");
+    if (evidence.GetProperty("Phones").GetArrayLength()!=2 || evidence.GetProperty("Images").GetArrayLength()!=1 ||
+        evidence.GetProperty("PhoneEvidence")[0].GetProperty("Kind").GetString()!="tel" ||
+        evidence.GetProperty("CategoryEvidence")[0].GetProperty("Kind").GetString()!="breadcrumb" ||
+        await db.Organizations.AnyAsync(o=>o.SourceId==reviewSource.Id)) throw new Exception("Review gate or evidence failed.");
+    if (!await queue.CompleteAsync(reviewLease)) throw new Exception("Review lease not completed.");
+    Console.WriteLine("Crawl review gate, phone and image evidence checks passed.");
     var doctorSource = new DiscoverySource { Name = "Doctor fixture", BaseUrl = "https://doctors.example/", Status = SourceReviewStatus.Approved };
     db.DiscoverySources.Add(doctorSource);
     var doctorRun = new CrawlRun { SourceId = doctorSource.Id, SourceRevision = doctorSource.Revision, MaxPages = 2, MaxDepth = 1 };
-    doctorRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, doctorRun.Id.ToString("N"), doctorRun.Id.ToString("D"), DateTimeOffset.UtcNow);
+    doctorRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, doctorRun.Id.ToString("N"), doctorRun.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(doctorRun);
     foreach (var url in new[] { "https://doctors.example/doctor/1/visit-1", "https://doctors.example/doctor/1/" })
         db.CrawlPages.Add(new CrawlPage { RunId = doctorRun.Id, Url = url, UrlHash = CrawlHandler.Hash(url) });
     await db.SaveChangesAsync();
     var doctorLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Doctor lease missing.");
-    await new CrawlHandler(db, new DoctorFixturePreview()).HandleAsync(doctorLease, default);
+    await Handler(db, new DoctorFixturePreview()).HandleAsync(doctorLease, default);
     db.ChangeTracker.Clear();
     var doctors = await db.Organizations.Where(x => x.SourceId == doctorSource.Id).ToListAsync();
     if (doctors.Count != 1 || doctors[0].SourceUrl != "https://doctors.example/doctor/1/" || await db.OrganizationPhones.CountAsync(x => x.OrganizationId == doctors[0].Id) != 2) throw new Exception("Canonical doctor identity was not deduplicated or phone observations were lost.");
     if (doctors[0].CategoryId is null || !await db.SourceCategories.AnyAsync(x => x.SourceId == doctorSource.Id && x.CategoryId == doctors[0].CategoryId && x.Name == "ENT")) throw new Exception("Doctor specialty category was not imported and assigned.");
     if (!await queue.CompleteAsync(doctorLease)) throw new Exception("Doctor fixture completion failed.");
     var fullRun = new CrawlRun { SourceId = fullSource.Id, SourceRevision = fullSource.Revision, MaxPages = 0, MaxDepth = 0 };
-    fullRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, fullRun.Id.ToString("N"), fullRun.Id.ToString("D"), DateTimeOffset.UtcNow);
+    fullRun.JobId = await queue.EnqueueAsync(CrawlHandler.Kind, fullRun.Id.ToString("N"), fullRun.Id.ToString("D"), DateTimeOffset.UtcNow.AddSeconds(-1));
     db.CrawlRuns.Add(fullRun); db.CrawlPages.Add(new CrawlPage { RunId = fullRun.Id, Url = fullSource.BaseUrl, UrlHash = CrawlHandler.Hash(fullSource.BaseUrl), Depth = 6 }); await db.SaveChangesAsync();
     var fullLease = await queue.ClaimAsync(CrawlHandler.Kind, TimeSpan.FromSeconds(120), true) ?? throw new Exception("Full crawl lease missing.");
-    try { await new CrawlHandler(db, new BroadFixturePreview()).HandleAsync(fullLease, default); throw new Exception("Full crawl did not interrupt."); } catch (OperationCanceledException) { }
+    try { await Handler(db, new BroadFixturePreview()).HandleAsync(fullLease, default); throw new Exception("Full crawl did not interrupt."); } catch (OperationCanceledException) { }
     db.ChangeTracker.Clear();
     if (await db.CrawlPages.CountAsync(x => x.RunId == fullRun.Id && x.Depth == 7 && !x.Processed) != 300) throw new Exception("Full crawl lost links or stopped at depth 5.");
     if (!await db.IndexedSourcePages.AnyAsync(x => x.SourceId == fullSource.Id && x.Url == fullSource.BaseUrl && x.Title == "Fixture" && x.LastRunId == fullRun.Id)) throw new Exception("Successful page was not indexed accurately.");
@@ -439,7 +487,7 @@ try
 finally
 {
     SqlConnection.ClearAllPools();
-    await using var master = new SqlConnection("Server=localhost;Database=master;Trusted_Connection=True;TrustServerCertificate=True");
+    await using var master = new SqlConnection($"Server={sqlServer};Database=master;Trusted_Connection=True;TrustServerCertificate=True");
     await master.OpenAsync(); await using var command = master.CreateCommand();
     command.CommandText = $"IF DB_ID(N'{database}') IS NOT NULL BEGIN ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{database}]; END";
     await command.ExecuteNonQueryAsync();
@@ -462,8 +510,10 @@ sealed class BroadFixturePreview : IDiscoveryPreview
     }
 }
 
-sealed class ObservationFixturePreview(PreviewObservation observation) : IDiscoveryPreview
+sealed class ObservationFixturePreview(PreviewObservation observation) : IDiscoveryPreview, IStoredPages
 {
+    public async Task<StoredPage> Read(Guid sourceId, string url, CancellationToken ct) =>
+        new(await Fetch(url, new Uri(url).Host, ct), DateTimeOffset.UtcNow);
     public Task<PreviewObservation> Fetch(string url, string host, CancellationToken ct) => Task.FromResult(observation);
 }
 
@@ -525,8 +575,10 @@ sealed class AsnafLaterConflictPreview : IDiscoveryPreview
             [new PreviewCategoryListingLink("https://asnafyab.ir/333"), new PreviewCategoryListingLink("https://asnafyab.ir/444")]));
 }
 
-sealed class FixturePreview(bool abortOnDetail = false, Func<Task>? beforeReturn = null) : IDiscoveryPreview
+sealed class FixturePreview(bool abortOnDetail = false, Func<Task>? beforeReturn = null) : IDiscoveryPreview, IStoredPages
 {
+    public async Task<StoredPage> Read(Guid sourceId, string url, CancellationToken ct) =>
+        new(await Fetch(url, new Uri(url).Host, ct), DateTimeOffset.UtcNow);
     public async Task<PreviewObservation> Fetch(string url, string host, CancellationToken ct)
     {
         if (beforeReturn is not null) await beforeReturn();

@@ -21,12 +21,18 @@ public sealed class CampaignSandboxDeliveryHandler(
         if (recipient is null) return new(JobFailure.Permanent, "RECIPIENT_MISSING");
         if (recipient.Status == "SandboxAccepted") return JobResult.Success();
         if (recipient.Status != "Queued") return new(JobFailure.Permanent, "RECIPIENT_STATE");
-        var campaign = await db.Campaigns.SingleOrDefaultAsync(x => x.Id == recipient.CampaignId, cancellationToken);
-        if (campaign is null || campaign.Revision != recipient.CampaignRevision || campaign.Status != CampaignStatus.Review || campaign.MessageContent.Length == 0 || campaign.ProviderMode != "sandbox" || campaign.DeliveryChannel != PermissionChannel.Sms)
-            return await RejectAsync(recipient, "CAMPAIGN_REVISION", cancellationToken);
-        var product = campaign.ProductId is { } productId ? await db.Products.AsNoTracking().SingleOrDefaultAsync(x => x.Id == productId, cancellationToken) : null;
-        if (product is null || product.Status != ProductStatus.Active || product.UpdatedAt != campaign.ProductUpdatedAt)
-            return await RejectAsync(recipient, "PRODUCT_CHANGED", cancellationToken);
+        var campaign = await db.Campaigns.AsNoTracking().SingleOrDefaultAsync(x => x.Id == recipient.CampaignId, cancellationToken);
+        var settings = await CampaignDelivery.Settings(db,cancellationToken);
+        if (!settings.SandboxCampaignsEnabled)
+            return await RejectAsync(recipient,"SANDBOX_DISABLED",cancellationToken);
+        if (campaign == null || campaign.Revision != recipient.CampaignRevision || recipient.Purpose != campaign.Purpose ||
+            lease.IdempotencyKey != recipient.IdempotencyKey || recipient.ChannelAddress != "sandbox:"+recipient.ContactId.ToString("N") ||
+            !await CampaignDelivery.Reviewed(db,campaign,settings,cancellationToken))
+            return await RejectAsync(recipient,"CAMPAIGN_REVISION",cancellationToken);
+        if (!CampaignDelivery.Within(campaign,settings,DateTimeOffset.UtcNow))
+            return await RejectAsync(recipient,"OUTSIDE_WINDOW",cancellationToken);
+        if (!await (await CampaignDelivery.Members(db,campaign,cancellationToken)).AnyAsync(x=>x.Id==recipient.ContactId,cancellationToken))
+            return await RejectAsync(recipient,"OUTSIDE_SEGMENT",cancellationToken);
         var decision = await consent.Evaluate(recipient.ContactId, PermissionChannel.Sms, recipient.Purpose, cancellationToken);
         if (decision != ConsentEvaluation.Allowed) return await RejectAsync(recipient, "CONSENT_BLOCKED", cancellationToken);
 

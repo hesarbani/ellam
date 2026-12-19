@@ -23,6 +23,15 @@ class CategoryTests(unittest.TestCase):
         self.assertFalse(extract_observation(script(business), 'https://behtarino.com/p/abcdefghij~other')['is_business_detail'])
         self.assertFalse(extract_observation(script(business) + script(business), url)['is_business_detail'])
 
+    def test_behtarino_uses_only_selected_record_for_phones_and_category(self):
+        url = 'https://behtarino.com/p/abcdefghij~shop'
+        record = {'@type': 'LocalBusiness', '@id': url, 'name': 'Shop', 'category': 'Cafe',
+                  'telephone': {'invalid': True}}
+        html = '<script type="application/ld+json">' + json.dumps(record) + '</script>'
+        result = extract_observation(html + '<a href="tel:02112345678">Directory</a>', url)
+        self.assertEqual(result['phones'], [])
+        self.assertEqual(result['category_evidence'], [{'name': 'Cafe', 'kind': 'structured'}])
+
     def test_asnafyab_labeled_contact_fields_are_scoped_to_listing(self):
         html = '''<h1><a href="/66538077">کلینیک تصویربرداری میلاد غرب</a></h1>
         <div><div class="row"><div class="col-sm-3">آدرس:</div><div class="col-sm-9">نامربوط</div></div></div>

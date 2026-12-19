@@ -1,7 +1,8 @@
 "use client";
+import { audienceLabel } from "@/config/navigation";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, BarChart3, Box, Building2, ClipboardList, Compass, MessageCircle, Search, UsersRound } from "lucide-react";
+import { ArrowLeft, BarChart3, Box, Building2, ClipboardList, Compass, MessageCircle, UsersRound } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 
 type Summary = { products: number; organizations: number; contacts: number; draftCampaigns: number };
@@ -13,10 +14,9 @@ const cards = [
 ] as const;
 const shortcuts = [
   { title: "محصولات و خدمات", detail: "معرفی محصول و دانش پاسخ‌گویی", href: "/products/catalog", icon: Box, tone: "violet" },
-  { title: "کشف مخاطب", detail: "تعریف گروه هدف و منابع کشف", href: "/discovery/segments", icon: Search, tone: "blue" },
-  { title: "بانک مخاطبان", detail: "جستجو در داده‌های موجود", href: "/contacts/organizations", icon: UsersRound, tone: "purple" },
+  { title: audienceLabel, detail: "گروه‌های هدف و اطلاعات مخاطبان", href: "/discovery/segments", icon: UsersRound, tone: "blue" },
   { title: "ارتباطات", detail: "صندوق گفتگوها و کانال‌ها", href: "/messages/inbox", icon: MessageCircle, tone: "orange" },
-  { title: "فروش و پیگیری", detail: "فرصت‌ها، وظایف و کمپین‌ها", href: "/sales/opportunities", icon: BarChart3, tone: "green" },
+  { title: "فروش و پیگیری", detail: "کمپین‌ها، وظایف و پیگیری‌ها", href: "/sales/campaigns", icon: BarChart3, tone: "green" },
 ] as const;
 
 export function Dashboard() {

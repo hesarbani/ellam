@@ -45,7 +45,7 @@ public sealed class ProductKnowledgeRepository(EllamDbContext db) : IProductKnow
             var questionExists = await db.Set<ProductQuestion>().FromSqlInterpolated($"SELECT * FROM [ProductQuestion] WITH (UPDLOCK, HOLDLOCK) WHERE [ProductId] = {id} AND [Id] = {questionId}").AnyAsync(ct);
             if (!questionExists) return null;
         }
-        var item = await db.Set<ProductKnowledge>().SingleOrDefaultAsync(x => x.ProductId == id && x.Key == key, ct);
+        var item = await db.Set<ProductKnowledge>().FromSqlInterpolated($"SELECT * FROM [ProductKnowledge] WITH (UPDLOCK, HOLDLOCK) WHERE [ProductId] = {id} AND [Key] = {key}").SingleOrDefaultAsync(ct);
         if (item is null)
         {
             if (revision != 0) return null;

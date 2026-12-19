@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 using Application;
 namespace Infrastrcuture;
 
-public sealed class PythonDiscoveryPreview(string executable, string workingDirectory) : IDiscoveryPreview
+public sealed class PythonDiscoveryPreview(string executable, string workingDirectory, Func<string, int?, CancellationToken, Task>? retryPolicy = null) : IDiscoveryPreview
 {
     private static readonly SemaphoreSlim Gate = new(4, 4);
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true, PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
@@ -32,6 +32,7 @@ public sealed class PythonDiscoveryPreview(string executable, string workingDire
         if (!await Gate.WaitAsync(TimeSpan.FromSeconds(35), ct)) throw new InvalidOperationException("عامل دریافت صفحه مشغول است.");
         try
         {
+            if (retryPolicy != null) await retryPolicy(allowedHost, null, ct);
             var utf8 = new UTF8Encoding(false);
             var start = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardInputEncoding = utf8, StandardOutputEncoding = utf8, StandardErrorEncoding = utf8, UseShellExecute = false, CreateNoWindow = true };
             start.Environment["PYTHONIOENCODING"] = "utf-8"; start.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
@@ -48,6 +49,8 @@ public sealed class PythonDiscoveryPreview(string executable, string workingDire
                 var json = await output; var diagnostics = await error;
                 if (process.ExitCode != 0)
                 {
+                    if (await ApplyRetryAsync(allowedHost, diagnostics, ct) is int blocked)
+                        throw new DiscoveryPreviewException($"SITEMAP_HTTP_{blocked}", blocked);
                     string message;
                     try { using var document = JsonDocument.Parse(diagnostics); message = document.RootElement.GetProperty("error").GetString() ?? ""; }
                     catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { message = ""; }
@@ -64,12 +67,19 @@ public sealed class PythonDiscoveryPreview(string executable, string workingDire
         }
         finally { Gate.Release(); }
     }
-    private async Task<AiPreviewObservation> FetchCore(string url, string allowedHost, bool includeAiContent, bool includeAllLinks, CancellationToken ct, bool includeStructure = false, string? approvedProfileRules = null, string? bearerToken = null)
+    public Task<AiPreviewObservation> ExtractStored(string url, string html, bool structure, string? rules, bool allLinks, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(html);
+        return FetchCore(url, "", false, allLinks, ct, structure, rules, storedHtml: html);
+    }
+
+    private async Task<AiPreviewObservation> FetchCore(string url, string allowedHost, bool includeAiContent, bool includeAllLinks, CancellationToken ct, bool includeStructure = false, string? approvedProfileRules = null, string? bearerToken = null, string? storedHtml = null)
     {
         // Bound subprocesses globally while permitting multiple sources to progress.
         if (!await Gate.WaitAsync(TimeSpan.FromSeconds(35), ct)) throw new InvalidOperationException("عامل دریافت صفحه مشغول است؛ کمی بعد دوباره تلاش کنید.");
         try
         {
+            if (retryPolicy != null) await retryPolicy(allowedHost, null, ct);
             var utf8 = new UTF8Encoding(false);
             var start = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardInputEncoding = utf8, StandardOutputEncoding = utf8, StandardErrorEncoding = utf8, UseShellExecute = false, CreateNoWindow = true };
             start.Environment["PYTHONIOENCODING"] = "utf-8";
@@ -80,19 +90,29 @@ public sealed class PythonDiscoveryPreview(string executable, string workingDire
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(30));
             try
             {
-                var output = ReadBoundedAsync(process.StandardOutput, process, includeAllLinks ? 8 * 1024 * 1024 : 256 * 1024, timeout.Token);
+                var output = ReadBoundedAsync(process.StandardOutput, process, 8 * 1024 * 1024, timeout.Token);
                 var error = ReadBoundedAsync(process.StandardError, process, 64 * 1024, timeout.Token);
-                await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new { mode = "fetch", source_url = url, allowed_host = allowedHost, approved = true, include_ai_content = includeAiContent, include_all_links = includeAllLinks, include_structure_sample = includeStructure, approved_profile_rules = approvedProfileRules, bearer_token = bearerToken }).AsMemory(), timeout.Token);
+                await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new { mode = storedHtml is null ? "fetch" : "extract", html = storedHtml, offline_links = storedHtml != null, save_public_snapshot = storedHtml == null && bearerToken == null, source_url = url, allowed_host = allowedHost, approved = storedHtml == null, include_ai_content = includeAiContent, include_all_links = includeAllLinks, include_structure_sample = includeStructure, approved_profile_rules = approvedProfileRules, bearer_token = bearerToken }).AsMemory(), timeout.Token);
                 process.StandardInput.Close();
                 await process.WaitForExitAsync(timeout.Token);
                 var json = await output; var diagnostics = await error;
-                if (process.ExitCode != 0) throw new DiscoveryPreviewException(ExplainFailure(diagnostics), ExtractHttpStatus(diagnostics), ExtractFailureCode(diagnostics));
+                if (process.ExitCode != 0)
+                {
+                    if (await ApplyRetryAsync(allowedHost, diagnostics, ct) is int blocked)
+                        throw new DiscoveryPreviewException(ExplainFailure(diagnostics), blocked, "SOURCE_RETRY_AFTER");
+                    throw new DiscoveryPreviewException(ExplainFailure(diagnostics), ExtractHttpStatus(diagnostics), ExtractFailureCode(diagnostics));
+                }
                 PreviewObservation? observation;
                 try { observation = JsonSerializer.Deserialize<PreviewObservation>(json, JsonOptions); }
                 catch (JsonException ex) { throw new InvalidOperationException("پاسخ ابزار جمع‌آوری معتبر نیست.", ex); }
                 if (observation is null || observation.SourceUrl != url || observation.Title is null || observation.Phones is null ||
                     observation.ContactPermission != "unknown" || observation.StoragePermission != "requires_policy_check")
                     throw new InvalidOperationException("قرارداد پاسخ ابزار جمع‌آوری معتبر نیست.");
+                if (storedHtml == null && bearerToken == null) {
+                    using var data = JsonDocument.Parse(json);
+                    if (data.RootElement.TryGetProperty("public_snapshot", out var snapshot))
+                        observation = observation with { PublicSnapshot = snapshot.GetString() };
+                }
                 var content = "";
                 if (includeAiContent) {
                     using var document = JsonDocument.Parse(json);
@@ -135,6 +155,20 @@ public sealed class PythonDiscoveryPreview(string executable, string workingDire
             };
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException) { return "SOURCE_ACCESS_FETCH_FAILED"; }
+    }
+
+    private async Task<int?> ApplyRetryAsync(string host, string diagnostics, CancellationToken ct)
+    {
+        var status = ExtractHttpStatus(diagnostics);
+        if (status is not (429 or 503)) return null;
+        var seconds = status == 429 ? 3600 : 0;
+        using var document = JsonDocument.Parse(diagnostics);
+        if (document.RootElement.TryGetProperty("retry_seconds", out var value) && value.ValueKind == JsonValueKind.Number &&
+            value.TryGetInt32(out int delay) && delay is > 0 and <= 31536000)
+            seconds = delay;
+        if (seconds == 0) return null;
+        if (retryPolicy != null) await retryPolicy(host, seconds, ct);
+        return status;
     }
 
     private static int? ExtractHttpStatus(string diagnostics)

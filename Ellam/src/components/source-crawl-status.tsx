@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
 
-type Crawl = { status: string; processedPages: number; discoveredPages?: number; stopReason?: string | null };
+type Crawl = { failedPages?: number; nextAttemptAt?: string; canResume?: boolean; status: string; processedPages: number; discoveredPages?: number; stopReason?: string | null };
 type State = { kind: "loading" } | { kind: "error" } | { kind: "empty" } | { kind: "ready"; crawl: Crawl };
 const labels: Record<string, string> = {
   Pending: "در صف", Running: "فعال یا در انتظار", Paused: "توقف موقت",
@@ -32,7 +32,7 @@ export function SourceCrawlStatus({ sourceId, sourceName, onOpen, refreshKey }: 
   }, [sourceId, refreshKey]);
 
   if (state.kind === "loading") return <span>در حال دریافت…</span>;
-  if (state.kind === "error") return <span title="اتصال یا مجوز مشاهده وضعیت را بررسی کنید">وضعیت نامشخص</span>;
+  if (state.kind === "error") return <button type="button" className="text-indigo-600 underline" onClick={onOpen}>وضعیت نامشخص، بررسی اجراها</button>;
   if (state.kind === "empty") return <button type="button" className="text-indigo-600 underline" onClick={onOpen}>بدون سابقه خزش</button>;
   const { crawl } = state;
   const active = crawl.status === "Running" || crawl.status === "Pending";
@@ -41,5 +41,8 @@ export function SourceCrawlStatus({ sourceId, sourceName, onOpen, refreshKey }: 
       <span aria-hidden="true" className={`h-2 w-2 rounded-full ${active ? "bg-emerald-500" : crawl.status === "Stopped" ? "bg-red-500" : "bg-slate-400"}`}/>{labels[crawl.status] ?? "وضعیت نامشخص"}
     </span>
     <span className="mt-1 block text-xs text-slate-500">{crawl.processedPages.toLocaleString("fa-IR")} صفحه پردازش‌شده{crawl.discoveredPages !== undefined ? ` از ${crawl.discoveredPages.toLocaleString("fa-IR")} کشف‌شده` : ""}</span>
+    {!!crawl.failedPages && <span className="block text-xs text-red-700">{crawl.failedPages.toLocaleString("fa-IR")} صفحه ناموفق</span>}
+    {crawl.canResume && <span className="block text-xs text-indigo-700">قابل ادامه</span>}
+    {active && crawl.nextAttemptAt && <span className="block text-xs text-slate-500">نوبت صف {new Date(crawl.nextAttemptAt).toLocaleString("fa-IR")}</span>}
   </button>;
 }

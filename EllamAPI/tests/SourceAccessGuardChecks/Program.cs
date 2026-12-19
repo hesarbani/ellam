@@ -9,7 +9,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 
 var name = "EllamAccessGuardTest_" + Guid.NewGuid().ToString("N");
-var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server=localhost;Database={name};Trusted_Connection=True;TrustServerCertificate=True").Options;
+var server = args.Contains("--localdb") ? @"(localdb)\MSSQLLocalDB" : "localhost";
+var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server={server};Database={name};Trusted_Connection=True;TrustServerCertificate=True").Options;
 await using var db = new EllamDbContext(options);
 try
 {
@@ -47,8 +48,10 @@ try
 }
 finally { await db.Database.EnsureDeletedAsync(); }
 
-sealed class GuardPreview : IDiscoveryPreview
+sealed class GuardPreview : IDiscoveryPreview, IStoredPages
 {
+    public async Task<StoredPage> Read(Guid sourceId, string url, CancellationToken ct) =>
+        new(await Fetch(url, new Uri(url).Host, ct), DateTimeOffset.UtcNow);
     public int Calls { get; private set; }
     public Task<PreviewObservation> Fetch(string url, string allowedHost, CancellationToken ct)
     {

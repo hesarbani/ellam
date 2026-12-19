@@ -14,6 +14,42 @@ class IdentifiedBusinessTests(unittest.TestCase):
                      'telephone': ['02112345678', '02112345679'],
                      'address': {'streetAddress': 'Example street', 'addressRegion': 'Tehran province', 'addressLocality': 'Tehran'}, 'url': self.url}
 
+    def test_ordered_images_are_valid_distinct_and_bounded(self):
+        items = ['https://u@a.example/a', 'javascript:1', 'https://x.example:90000/', 'https://a.example/ bad',
+                 'https://i.example/first', {'@type': 'ImageObject', 'url': 'https://i.example/first'},
+                 {'@type': 'ImageObject', 'contentUrl': 'https://i.example/second'},
+                 {'@type': 'Thing', 'url': 'https://i.example/unbound'}]
+        self.node['image'] = items + ['https://i.example/' + str(i) for i in range(20)]
+        result = extract_observation(document(self.node), self.url)
+        self.assertEqual(result['image_url'], 'https://i.example/first')
+        self.assertEqual(result['image_urls'], ['https://i.example/first', 'https://i.example/second']
+                         + ['https://i.example/' + str(i) for i in range(10)])
+
+    def test_unrelated_directory_data_does_not_fill_listing(self):
+        site = {'@type': 'Organization', 'name': 'Directory', 'telephone': '02100000000',
+                'category': 'Directory', 'image': 'https://i.example/logo', 'address': 'Site office'}
+        ad = '<span id="FirstNameLabel2">Seller</span><span id="PhoneLabel">02112345678</span>'
+        result = extract_observation(document(site) + ad, 'https://iran-tejarat.com/Ads1813/123.html')
+        self.assertEqual(result['phones'], ['02112345678'])
+        self.assertEqual(result['phone_evidence'], [{'phone': '02112345678', 'kind': 'detail'}])
+        self.assertFalse(result.get('image_url'))
+        self.assertFalse(result.get('address'))
+        self.assertFalse(result.get('category'))
+        listing = '<h1><a href="/66538077">Shop</a></h1>'
+        result = extract_observation(document(site) + listing, 'https://asnafyab.ir/66538077')
+        self.assertEqual(result['phone_evidence'], [{'phone': '66538077', 'kind': 'source_path'}])
+
+    def test_evidence_from_selected_entity_only(self):
+        self.node['category'] = 'Bakery'
+        result = extract_observation(document(self.node) + '<a href="tel:09999999999">Other</a>', self.url)
+        self.assertEqual(result['category_evidence'], [{'name': 'Bakery', 'kind': 'structured'}])
+        self.assertEqual(result['phone_evidence'],
+                         [{'phone': phone, 'kind': 'structured'} for phone in self.node['telephone']])
+        self.node['serviceType'] = 'Cafe'
+        result = extract_observation(document(self.node), self.url)
+        self.assertFalse(result['category_evidence'])
+        self.assertIsNone(result['category'])
+
     def test_extracts_only_identified_business_contacts(self):
         html = document(self.node) + '<a href="tel:09999999999">other</a>'
         result = extract_observation(html, self.url)

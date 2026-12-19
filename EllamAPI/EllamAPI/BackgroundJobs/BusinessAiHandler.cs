@@ -10,7 +10,7 @@ namespace EllamAPI.BackgroundJobs;
 // Payload contains identifiers and policy metadata only; never credentials or page contents.
 public sealed record BusinessAiJob(Guid OrganizationId, string Url, BusinessAiAutomationSnapshot Policy);
 
-public sealed class BusinessAiHandler(EllamDbContext db, IDiscoveryPreview preview, AiSettingsStore settingsStore) : IJobHandler
+public sealed class BusinessAiHandler(EllamDbContext db, IStoredPages pages, AiSettingsStore settingsStore) : IJobHandler
 {
     public const string Kind = "business-ai-analysis";
     public async Task<JobResult> HandleAsync(JobLease lease, CancellationToken ct)
@@ -20,11 +20,13 @@ public sealed class BusinessAiHandler(EllamDbContext db, IDiscoveryPreview previ
         catch (JsonException) { return new(JobFailure.Permanent, "INVALID_PAYLOAD"); }
         if (job?.Policy is not null && !await SourceAccessGuard.IsPublic(db, job.Policy.SourceId, ct)) return new(JobFailure.Permanent, "SOURCE_ACCESS_NOT_READY");
         if (job?.Policy is null || job.OrganizationId == Guid.Empty || !await Current(job, ct)) return JobResult.Success();
+        // A crash between committing observations and completing the lease must not bill another inference.
+        if (await db.BusinessAiSuggestions.AsNoTracking().AnyAsync(x => x.JobId == lease.Id, ct)) return JobResult.Success();
         var source = await db.DiscoverySources.AsNoTracking().SingleAsync(x => x.Id == job.Policy.SourceId, ct);
         if (!CrawlHandler.TryCanonical(job.Url, source.BaseUrl, out var canonical) || canonical != job.Url) return new(JobFailure.Permanent, "INVALID_URL");
         try
         {
-            var fetched = await preview.FetchForAi(job.Url, new Uri(source.BaseUrl).IdnHost, ct);
+            var fetched = await pages.Read(source.Id, job.Url, ct);
             if (fetched.Observation.SourceUrl != job.Url || string.IsNullOrWhiteSpace(fetched.Content) || fetched.Content.Length > 24000) return new(JobFailure.Permanent, "INVALID_PAGE");
             // Re-read consent and settings immediately before the external network boundary.
             if (!await Current(job, ct)) return JobResult.Success();
@@ -47,7 +49,9 @@ public sealed class BusinessAiHandler(EllamDbContext db, IDiscoveryPreview previ
             return JobResult.Success();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) when (ex is DiscoveryPreviewException or BusinessPageAiException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception or System.Security.Cryptography.CryptographicException)
+        catch (BusinessPageAiException ex) { return new(ex.Retryable ? JobFailure.Retryable : JobFailure.Permanent, ex.Code); }
+        catch (DiscoveryPreviewException) { return new(JobFailure.Permanent, "NO_INTERNAL_PAGE"); }
+        catch (Exception ex) when (ex is DiscoveryPreviewException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception or System.Security.Cryptography.CryptographicException)
         { return new(JobFailure.Retryable, "AI_ANALYSIS_UNAVAILABLE"); }
     }
 

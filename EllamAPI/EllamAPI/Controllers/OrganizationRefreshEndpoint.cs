@@ -9,7 +9,7 @@ namespace EllamAPI;
 
 public static class OrganizationRefreshEndpoint
 {
-    public static async Task<IResult> Handle(Guid id, EllamDbContext db, IDiscoveryPreview preview, CancellationToken ct)
+    public static async Task<IResult> Handle(Guid id, EllamDbContext db, IStoredPages pages, CancellationToken ct)
     {
         var initial = await db.Organizations.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
         if (initial is null || initial.MergedIntoOrganizationId is not null) return Results.NotFound();
@@ -18,14 +18,15 @@ public static class OrganizationRefreshEndpoint
         if (source is null || source.Status != SourceReviewStatus.Approved || !CrawlHandler.TryCanonical(initial.SourceUrl, source.BaseUrl, out var target) || target != initial.SourceUrl)
             return Results.Conflict(new { error = "منبع تأیید نشده یا نشانی کسب‌وکار خارج از محدوده منبع است." });
         if (!await SourceAccessGuard.IsPublic(db, source.Id, ct)) return SourceAccessGuard.NotReady();
-        PreviewObservation observation;
-        try { observation = await preview.Fetch(target, new Uri(source.BaseUrl).IdnHost, ct); }
+        StoredPage saved;
+        try { saved = await pages.Read(source.Id, target, ct); }
         catch (DiscoveryPreviewException ex) { return Results.UnprocessableEntity(new { error = ex.Message }); }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception) { return Results.Problem("دریافت صفحه فعلاً ممکن نیست؛ بعداً دوباره تلاش کنید.", statusCode: 503); }
+        var observation = saved.Observation;
         if (!observation.IsBusinessDetail || observation.SourceUrl != target)
             return Results.UnprocessableEntity(new { error = "اطلاعات این صفحه به عنوان جزئیات کسب‌وکار شناسایی نشد." });
 
-        // Do not hold SQL locks while performing network I/O. Recheck identity and
+        // Recheck identity and
         // source approval inside a serializable transaction immediately before saving.
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         var currentSource = await db.DiscoverySources.SingleOrDefaultAsync(x => x.Id == source.Id, ct);
@@ -33,6 +34,7 @@ public static class OrganizationRefreshEndpoint
         if (!await SourceAccessGuard.IsPublic(db, source.Id, ct)) return SourceAccessGuard.NotReady();
         if (currentSource is null || currentSource.Status != SourceReviewStatus.Approved || currentSource.Revision != source.Revision || current is null || current.MergedIntoOrganizationId is not null || current.SourceId != source.Id || current.SourceUrl != target)
             return Results.Conflict(new { error = "منبع یا کسب‌وکار هنگام دریافت تغییر کرده است؛ دوباره تلاش کنید." });
+        if (current.SourceObservedAt > saved.ObservedAt) return Results.Conflict(new { error = "نسخهٔ داخلی از اطلاعات فعلی قدیمی‌تر است." });
         Guid? categoryId = null, categorySourceId = null;
         if (observation.CategoryPaths is { Length: 1 } && string.IsNullOrWhiteSpace(current.Category) && current.CategoryId is null)
         {
@@ -59,7 +61,7 @@ public static class OrganizationRefreshEndpoint
         if (categoryWasMissing && categoryId is not null && categorySourceId is not null && current.CategoryId == categoryId)
             current.AutoCategorySourceId = categorySourceId;
         await OrganizationPhoneObservations.Record(db, current, observation.Phones, source.Id, target, ct);
-        current.SourceObservedAt = DateTimeOffset.UtcNow;
+        if (current.SourceObservedAt is null || current.SourceObservedAt < saved.ObservedAt) current.SourceObservedAt = saved.ObservedAt;
         if (current.Revision == int.MaxValue) return Results.Conflict(new { error = "نسخه کسب‌وکار قابل افزایش نیست." });
         current.Revision++;
         await db.SaveChangesAsync(ct);

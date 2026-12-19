@@ -30,6 +30,8 @@ public static class CrawlEndpoints
             return Results.Accepted(value: run);
         });
         group.MapPost("/crawl", async (Guid sourceId, CrawlRequest input, EllamDbContext db, IJobQueue queue, IConfiguration configuration, CancellationToken ct) => {
+            if (input.TemplateId != null || input.SegmentId != null || input.ResearchRequestId != null)
+                return Results.BadRequest(new {error = "درخواست قدیمی پشتیبانی نمی‌شود. خزش را از صفحهٔ منابع تنظیم کنید."});
             if (!input.FullCrawl && (input.MaxPages is < 1 or > 200 || input.MaxDepth is < 0 or > 5)) return Results.BadRequest(new { error = "حداکثر صفحات باید بین ۱ تا ۲۰۰ و عمق بین صفر تا ۵ باشد." });
             await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
             var source = await db.DiscoverySources.FromSqlInterpolated($"SELECT * FROM [DiscoverySources] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={sourceId}").SingleOrDefaultAsync(ct);
@@ -69,7 +71,8 @@ public static class CrawlEndpoints
             if (access?.Mode != "BearerToken" && input.FullCrawl && string.IsNullOrWhiteSpace(sitemap) && new Uri(root).AbsolutePath == "/") { sitemap = new Uri(new Uri(root), "/sitemap.xml").AbsoluteUri; optional = true; }
             if (!string.IsNullOrWhiteSpace(sitemap) && CrawlHandler.TryCanonical(sitemap, source.BaseUrl, out var canonicalSitemap))
                 db.CrawlSitemaps.Add(new CrawlSitemap { RunId = run.Id, Url = canonicalSitemap, UrlHash = CrawlHandler.Hash(canonicalSitemap), OptionalProbe = optional });
-            await db.SaveChangesAsync(ct); await tx.CommitAsync(ct);
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
             return Results.Accepted(value: run);
         });
         foreach (var action in new[] { "pause", "resume", "cancel" })
@@ -81,20 +84,65 @@ public static class CrawlEndpoints
             var p = Math.Max(1, page ?? 1); var size = Math.Clamp(pageSize ?? 10, 1, 50);
             var query = db.CrawlRuns.AsNoTracking().Where(x => x.SourceId == sourceId);
             var total = await query.CountAsync(ct);
-            var rows = await (from run in query join job in db.QueuedJobs.AsNoTracking() on run.JobId equals job.Id into jobs from job in jobs.DefaultIfEmpty() select new { run, queueStatus = job == null ? (QueuedJobStatus?)null : job.Status, queueError = job == null ? null : job.LastErrorCode, queueKind = job == null ? null : job.Kind })
+            var rows = await (from run in query join job in db.QueuedJobs.AsNoTracking() on run.JobId equals job.Id into jobs from job in jobs.DefaultIfEmpty() select new { run, queueStatus = job == null ? (QueuedJobStatus?)null : job.Status, queueError = job == null ? null : job.LastErrorCode, availableAt = job == null ? (DateTimeOffset?)null : job.AvailableAt, queueKind = job == null ? null : job.Kind })
                 .OrderByDescending(x => activeFirst == true && (x.run.Status == "Pending" || x.run.Status == "Running") && (x.queueStatus == QueuedJobStatus.Pending || x.queueStatus == QueuedJobStatus.Leased))
                 .ThenByDescending(x => activeFirst == true && x.run.Status == "Paused" && x.queueStatus == QueuedJobStatus.Paused)
                 .ThenByDescending(x => x.run.CreatedAt).ThenByDescending(x => x.run.Id).Skip((p - 1) * size).Take(size).ToListAsync(ct);
             var runIds = rows.Select(x => x.run.Id).ToArray();
             var counts = await db.CrawlPages.AsNoTracking().Where(x => runIds.Contains(x.RunId)).GroupBy(x => x.RunId)
-                .Select(g => new { RunId = g.Key, Discovered = g.Count(), Pending = g.Count(x => !x.Processed) }).ToDictionaryAsync(x => x.RunId, ct);
+                .Select(g => new { RunId = g.Key, Discovered = g.Count(), Pending = g.Count(x => !x.Processed), Ambiguous = g.Count(x => x.CategoryAmbiguous) }).ToDictionaryAsync(x => x.RunId, ct);
             var pendingSitemaps = await db.CrawlSitemaps.AsNoTracking().Where(x => runIds.Contains(x.RunId) && !x.Completed).Select(x => x.RunId).Distinct().ToListAsync(ct);
-            var source = await db.DiscoverySources.AsNoTracking().Where(x => x.Id == sourceId).Select(x => new { x.Status, x.Revision }).SingleOrDefaultAsync(ct);
+            var source = await db.DiscoverySources.AsNoTracking().Where(x => x.Id == sourceId).Select(x => new { x.Status, x.Revision, x.BaseUrl }).SingleOrDefaultAsync(ct);
             var accessRevision = await db.SourceAccessSettings.AsNoTracking().Where(x => x.SourceId == sourceId).Select(x => (int?)x.Revision).SingleOrDefaultAsync(ct) ?? 0;
             var anotherActive = await (from other in db.CrawlRuns.AsNoTracking() join job in db.QueuedJobs.AsNoTracking() on other.JobId equals job.Id where other.SourceId == sourceId && (other.Status == "Pending" || other.Status == "Running" || other.Status == "Paused") && (job.Status == QueuedJobStatus.Pending || job.Status == QueuedJobStatus.Leased || job.Status == QueuedJobStatus.Paused) select other.Id).ToListAsync(ct);
-            var items = rows.Select(x => new { x.run.Id, x.run.SourceId, Status = (x.run.Status is "Pending" or "Running") && x.queueStatus is not (QueuedJobStatus.Pending or QueuedJobStatus.Leased) || x.run.Status == "Paused" && x.queueStatus != QueuedJobStatus.Paused ? "Stopped" : x.run.Status, StopReason = x.run.StopReason ?? (x.queueStatus is QueuedJobStatus.NeedsReview or QueuedJobStatus.DeadLetter ? x.queueError : null), CanResume = x.queueKind == CrawlHandler.Kind && CanResume(x.run.Status, x.run.StopReason, x.queueStatus, x.queueError) && source is { Status: SourceReviewStatus.Approved } && source.Revision == x.run.SourceRevision && accessRevision == x.run.AccessRevision && !anotherActive.Any(id => id != x.run.Id) && ((counts.GetValueOrDefault(x.run.Id)?.Pending ?? 0) > 0 || pendingSitemaps.Contains(x.run.Id)), x.run.MaxPages, x.run.MaxDepth, FullCrawl = x.run.MaxPages == 0, DiscoveredPages = counts.GetValueOrDefault(x.run.Id)?.Discovered ?? 0, PendingPages = counts.GetValueOrDefault(x.run.Id)?.Pending ?? 0, x.run.ProcessedPages, x.run.FoundBusinesses, x.run.FailedPages, x.run.CreatedAt, x.run.CompletedAt });
+            var now = DateTimeOffset.UtcNow;
+            var host = Uri.TryCreate(source?.BaseUrl, UriKind.Absolute, out var address) ? address.IdnHost.TrimEnd('.').ToLowerInvariant() : "";
+            var retryKey = DomainRequestThrottle.RetryKey(host);
+            var throttle = await db.CrawlDomainThrottles.AsNoTracking().Where(t => (t.Host == host || t.Host == retryKey) && t.NextAllowedAt > now)
+                .MaxAsync(t => (DateTimeOffset?)t.NextAllowedAt, ct);
+            var items = rows.Select(x =>
+            {
+                var run = x.run;
+                var count = counts.GetValueOrDefault(run.Id);
+                var interrupted = (run.Status is "Pending" or "Running") && x.queueStatus is not (QueuedJobStatus.Pending or QueuedJobStatus.Leased)
+                    || run.Status == "Paused" && x.queueStatus != QueuedJobStatus.Paused;
+                var status = interrupted ? "Stopped" : run.Status;
+                var reason = run.StopReason ?? (x.queueStatus is QueuedJobStatus.NeedsReview or QueuedJobStatus.DeadLetter ? x.queueError : null);
+                string? blocked = status is not ("Stopped" or "Paused") ? null
+                    : x.queueKind != CrawlHandler.Kind ? "وضعیت کار را در مرکز نظارت بررسی کنید."
+                    : source is not { Status: SourceReviewStatus.Approved } || source.Revision != run.SourceRevision || accessRevision != run.AccessRevision ? "منبع یا دسترسی تغییر کرده است. پس از بررسی، اجرای تازه بسازید."
+                    : (count?.Pending ?? 0) == 0 && !pendingSitemaps.Contains(run.Id) ? "صفحه یا نقشه‌ای برای ادامه باقی نمانده است."
+                    : anotherActive.Any(id => id != run.Id) ? "ابتدا اجرای فعال دیگر این منبع را بررسی کنید."
+                    : !CanResume(run.Status, run.StopReason, x.queueStatus, x.queueError) ? "ادامهٔ مستقیم ممکن نیست. علت توقف و وضعیت صف را بررسی کنید."
+                    : null;
+                return new
+                {
+                    run.Id, run.SourceId, Status = status, StopReason = SafeCrawlCode(reason),
+                    CanResume = (status is "Stopped" or "Paused") && blocked is null, ResumeBlockReason = blocked,
+                    NextAttemptAt = x.queueStatus == QueuedJobStatus.Pending && x.availableAt > now ? x.availableAt : null,
+                    LastRetryReason = x.queueStatus == QueuedJobStatus.Pending ? SafeCrawlCode(x.queueError) : null,
+                    HostAvailableAt = status is "Pending" or "Running" or "Paused" or "Stopped" ? throttle : null,
+                    run.MaxPages, run.MaxDepth, FullCrawl = run.MaxPages == 0, DiscoveredPages = count?.Discovered ?? 0,
+                    PendingPages = count?.Pending ?? 0, AmbiguousCategoryPages = count?.Ambiguous ?? 0,
+                    run.ProcessedPages, run.FoundBusinesses, run.FailedPages, run.LastFetchedAt, run.CreatedAt, run.CompletedAt
+                };
+            });
             return Results.Ok(new { items, total, page = p, pageSize = size });
         });
+    }
+
+    private static string? SafeCrawlCode(string? code)
+    {
+        if (code is null) return null;
+        return code is "HANDLER_EXCEPTION" or "LEASE_EXPIRED" or "USER_PAUSED" or "USER_CANCELLED" or "PROFILE_IN_USE"
+            or "PROFILE_REVOKED" or "SESSION_PROFILE_NOT_FOUND" or "FETCH_UNAVAILABLE" or "PAGE_COVERAGE_INCOMPLETE"
+            or "AUTH_FETCH_UNSUPPORTED" or "SOURCE_CHANGED" or "SOURCE_AUTH_EXPIRED" or "SITEMAP_DOCUMENT_LIMIT"
+            or "SITEMAP_CHANGED_OR_INVALID" or "SITEMAP_FETCH_UNAVAILABLE" or "SITEMAP_INVALID" or "SITEMAP_INVALID_OR_UNAVAILABLE"
+            or "SITEMAP_COVERAGE_INCOMPLETE" or "DIVAR_AD_FETCH_FAILED" or "DIVAR_CONTACT_BUDGET_EXHAUSTED"
+            or "DIVAR_AD_CHECKPOINT_REJECTED" or "DIVAR_CONTACT_UNAVAILABLE" or "DIVAR_PAGE_WORKER_UNAVAILABLE"
+            or "LISTING_COVERAGE_INCOMPLETE" or "LISTING_CHECKPOINT_REJECTED" or "LISTING_PROCESS_ERROR"
+            || code.Length <= 64 && Regex.IsMatch(code, @"^(?:(?:SITEMAP_|SOURCE_)?HTTP_[1-5][0-9]{2}|SOURCE_ACCESS_(?:CHANGED|FETCH_FAILED|INVALID|NOT_READY|SITEMAP_UNSUPPORTED)|SOURCE_FETCH_(?:DNS|NETWORK|TIMEOUT|ENCODING|TOO_LARGE|NON_HTML|UNSAFE_ADDRESS|REDIRECT)|(?:CONTACT|BROWSER|LISTING|DIVAR)_(?:AUTH_REQUIRED|TIMEOUT|BROWSER_FAILED|ACCESS_CHALLENGE|ACCESS_DENIED|RATE_LIMITED|BUDGET_STORAGE_FAILED|BUDGET_CLOCK_ROLLBACK|SHARED_BUDGET_EXHAUSTED|REQUEST_BUDGET_EXHAUSTED))\z", RegexOptions.CultureInvariant)
+            ? code : "CRAWL_ERROR";
     }
 
     public static async Task<IResult> Control(Guid sourceId, Guid runId, string action, EllamDbContext db, CancellationToken ct)
@@ -124,7 +172,7 @@ public static class CrawlEndpoints
             if (await (from other in db.CrawlRuns join otherJob in db.QueuedJobs on other.JobId equals otherJob.Id
                 where other.SourceId == sourceId && other.Id != run.Id && (other.Status == "Pending" || other.Status == "Running" || other.Status == "Paused") && (otherJob.Status == QueuedJobStatus.Pending || otherJob.Status == QueuedJobStatus.Leased || otherJob.Status == QueuedJobStatus.Paused)
                 select other.Id).AnyAsync(ct)) return Results.Conflict(new { error = "خزش دیگری برای منبع وجود دارد." });
-            job.Status = QueuedJobStatus.Pending; job.Attempts = 0; job.AvailableAt = DateTimeOffset.UtcNow; job.LastErrorCode = null; job.CompletedAt = null;
+            job.Status = QueuedJobStatus.Pending; job.Attempts = 0; job.AvailableAt = await db.Database.SqlQueryRaw<DateTimeOffset>("SELECT SYSDATETIMEOFFSET() AS [Value]").SingleAsync(ct); job.LastErrorCode = null; job.CompletedAt = null;
             job.LeaseToken = null; job.LeaseExpiresAt = null; job.LeaseSafeToRetry = false;
             run.Status = "Pending"; run.StopReason = null; run.CompletedAt = null;
         }
@@ -152,5 +200,5 @@ public static class CrawlEndpoints
         return status == "Stopped" && queueStatus == QueuedJobStatus.Completed && stopReason is "SOURCE_ACCESS_FETCH_FAILED" or "SOURCE_FETCH_NETWORK" or "SOURCE_FETCH_DNS" or "SOURCE_FETCH_TIMEOUT" or "DIVAR_CONTACT_BUDGET_EXHAUSTED" or "DIVAR_AD_FETCH_FAILED" or "LISTING_TIMEOUT" or "LISTING_BROWSER_FAILED" or "LISTING_AUTH_REQUIRED" or "LISTING_ACCESS_CHALLENGE" or "LISTING_ACCESS_DENIED" or "LISTING_RATE_LIMITED" or "LISTING_SHARED_BUDGET_EXHAUSTED" or "LISTING_REQUEST_BUDGET_EXHAUSTED" or "BROWSER_RATE_LIMITED" or "BROWSER_AUTH_REQUIRED" or "BROWSER_ACCESS_DENIED" or "BROWSER_ACCESS_CHALLENGE" or "BROWSER_REQUEST_BUDGET_EXHAUSTED" or "BROWSER_SHARED_BUDGET_EXHAUSTED" or "PROFILE_IN_USE" or "SESSION_PROFILE_NOT_FOUND" or "CONTACT_ACCESS_DENIED" or "CONTACT_RATE_LIMITED";
     }
 }
-public sealed record CrawlRequest(int MaxPages, int MaxDepth, bool FullCrawl = false, string? SitemapUrl = null, string? StartUrl = null);
+public sealed record CrawlRequest(int MaxPages, int MaxDepth, bool FullCrawl = false, string? SitemapUrl = null, string? StartUrl = null, Guid? SegmentId = null, Guid? TemplateId = null, Guid? ResearchRequestId = null);
 public sealed record ReprocessPageRequest(string Url);

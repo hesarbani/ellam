@@ -17,7 +17,7 @@ try {
     try {
         & dotnet run --no-build --no-launch-profile -- --initialize *> $null
         if ($LASTEXITCODE -ne 0) { throw 'Test database initialization failed.' }
-        $process = Start-Process -FilePath 'dotnet' -ArgumentList @('bin\Debug\net9.0\EllamAPI.dll','--urls','http://127.0.0.1:5134') -WorkingDirectory $api -PassThru -WindowStyle Hidden -RedirectStandardOutput $logPath -RedirectStandardError $errPath
+        $process = Start-Process -FilePath 'dotnet' -ArgumentList @('bin\Debug\net10.0\EllamAPI.dll','--urls','http://127.0.0.1:5134') -WorkingDirectory $api -PassThru -WindowStyle Hidden -RedirectStandardOutput $logPath -RedirectStandardError $errPath
         $ready = $false
         for ($i = 0; $i -lt 80; $i++) { if ($process.HasExited) { throw 'Test API exited before readiness.' }; try { if ((Invoke-WebRequest 'http://127.0.0.1:5134/health' -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200) { Start-Sleep -Milliseconds 250; if ($process.HasExited) { throw 'Test API exited before readiness.' }; $ready = $true; break } } catch { Start-Sleep -Milliseconds 250 } }
         if (!$ready) { throw 'Test API did not become ready.' }

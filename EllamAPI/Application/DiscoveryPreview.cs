@@ -3,7 +3,13 @@ public sealed record PreviewLink(string Title, string Url);
 public sealed record PreviewCategorySegment(string Name, string? Url);
 public sealed record PreviewCategoryListingLink(string Url);
 public sealed record PreviewStructuredEntity(string EntityType, string SourceEntityKey, ExtractedFieldInput[] Fields);
-public sealed record PreviewObservation(string SourceUrl, string Title, string[] Phones, string? Category, string ContactPermission, string StoragePermission, PreviewLink[]? Links = null, string? BusinessName = null, string? Address = null, string? Website = null, string? Email = null, string? ImageUrl = null, double? Latitude = null, double? Longitude = null, PreviewCategorySegment[][]? CategoryPaths = null, bool IsBusinessDetail = false, string? City = null, PreviewCategoryListingLink[]? CategoryListingLinks = null, PreviewStructuredEntity[]? StructuredEntities = null, int? HttpStatus = null, string? ContentType = null, Dictionary<string, string[]>? ProfileCssValues = null, string[]? ProfileJsonDocuments = null, string? Province = null, string? BusinessIdentityUrl = null, Dictionary<string, PreviewLink[]>? ProfileLinkValues = null);
+public sealed record PhoneEvidence(string Phone, string Kind);
+public sealed record CategoryEvidence(string Name, string Kind);
+public sealed record PreviewObservation(string SourceUrl, string Title, string[] Phones, string? Category, string ContactPermission, string StoragePermission, PreviewLink[]? Links = null, string? BusinessName = null, string? Address = null, string? Website = null, string? Email = null, string? ImageUrl = null, double? Latitude = null, double? Longitude = null, PreviewCategorySegment[][]? CategoryPaths = null, bool IsBusinessDetail = false, string? City = null, PreviewCategoryListingLink[]? CategoryListingLinks = null, PreviewStructuredEntity[]? StructuredEntities = null, int? HttpStatus = null, string? ContentType = null, Dictionary<string, string[]>? ProfileCssValues = null, string[]? ProfileJsonDocuments = null, string? Province = null, string? BusinessIdentityUrl = null, Dictionary<string, PreviewLink[]>? ProfileLinkValues = null, string[]? ImageUrls = null, PhoneEvidence[]? PhoneEvidence = null, CategoryEvidence[]? CategoryEvidence = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? PublicSnapshot { get; init; }
+}
 public sealed class DiscoveryPreviewException(string message, int? httpStatus = null, string? failureCode = null) : Exception(message)
 {
     public int? HttpStatus { get; } = httpStatus;

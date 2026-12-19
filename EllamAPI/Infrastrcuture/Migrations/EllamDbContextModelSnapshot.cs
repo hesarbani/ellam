@@ -17,7 +17,7 @@ namespace Infrastrcuture.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "9.0.11")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 128);
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
@@ -517,7 +517,7 @@ namespace Infrastrcuture.Migrations
                     b.HasIndex("IdempotencyKey")
                         .IsUnique();
 
-                    b.HasIndex("CampaignId", "ContactId")
+                    b.HasIndex("CampaignId", "CampaignRevision", "ContactId")
                         .IsUnique();
 
                     b.ToTable("CampaignRecipients");
@@ -742,7 +742,7 @@ namespace Infrastrcuture.Migrations
 
                     b.ToTable("CommunicationMessages", t =>
                         {
-                            t.HasCheckConstraint("CK_CommunicationMessage_State", "[Direction] IN ('Inbound','Outbound') AND [Status] IN ('Unread','Read','Draft','Sent','Failed','Closed','Sending')");
+                            t.HasCheckConstraint("CK_CommunicationMessage_State", "[Direction] IN ('Inbound','Outbound') AND [Status] IN ('Unread','Read','Draft','Sent','Failed','Closed','Sending','Unconfirmed','Delivered','Undeliverable')");
                         });
                 });
 
@@ -1449,6 +1449,9 @@ namespace Infrastrcuture.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("nvarchar(100)");
 
+                    b.Property<string>("PublicObservationJson")
+                        .HasColumnType("nvarchar(max)");
+
                     b.Property<Guid>("SourceId")
                         .HasColumnType("uniqueidentifier");
 
@@ -2086,6 +2089,52 @@ namespace Infrastrcuture.Migrations
                     b.ToTable("ProductQuestion");
                 });
 
+            modelBuilder.Entity("Domain.ProspectRecord", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ActorId")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<bool>("Archived")
+                        .HasColumnType("bit");
+
+                    b.Property<Guid?>("CampaignId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ContactIdsJson")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("nvarchar(150)");
+
+                    b.Property<string>("ResultJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("SettingsJson")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CampaignId")
+                        .IsUnique()
+                        .HasFilter("[CampaignId] IS NOT NULL");
+
+                    b.HasIndex("Archived", "CreatedAt");
+
+                    b.ToTable("ProspectRecords");
+                });
+
             modelBuilder.Entity("Domain.QueuedJob", b =>
                 {
                     b.Property<Guid>("Id")
@@ -2147,6 +2196,74 @@ namespace Infrastrcuture.Migrations
                         {
                             t.HasCheckConstraint("CK_QueuedJobs_Kind", "DATALENGTH([Kind]) > 0 AND DATALENGTH([Kind]) = 2 * LEN([Kind]) AND [Kind] COLLATE Latin1_General_100_BIN2 NOT LIKE '%[^-A-Za-z0-9_.]%'");
                         });
+                });
+
+            modelBuilder.Entity("Domain.ResearchReport", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("Data")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("int");
+
+                    b.Property<Guid>("StudyId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("StudyId", "CreatedAt");
+
+                    b.ToTable("ResearchReports");
+                });
+
+            modelBuilder.Entity("Domain.ResearchRequest", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ActorId")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("Filters")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("int");
+
+                    b.Property<Guid?>("RunId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("SourceId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("StudyId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RunId");
+
+                    b.HasIndex("SourceId");
+
+                    b.HasIndex("StudyId", "SourceId", "Revision")
+                        .IsUnique()
+                        .HasFilter("[RunId] IS NULL");
+
+                    b.ToTable("ResearchRequests");
                 });
 
             modelBuilder.Entity("Domain.SalesTask", b =>
@@ -3198,6 +3315,43 @@ namespace Infrastrcuture.Migrations
                     b.HasOne("Domain.Product", null)
                         .WithMany()
                         .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Domain.ProspectRecord", b =>
+                {
+                    b.HasOne("Domain.Campaign", null)
+                        .WithMany()
+                        .HasForeignKey("CampaignId")
+                        .OnDelete(DeleteBehavior.SetNull);
+                });
+
+            modelBuilder.Entity("Domain.ResearchReport", b =>
+                {
+                    b.HasOne("Domain.MarketStudy", null)
+                        .WithMany()
+                        .HasForeignKey("StudyId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Domain.ResearchRequest", b =>
+                {
+                    b.HasOne("Domain.CrawlRun", null)
+                        .WithMany()
+                        .HasForeignKey("RunId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Domain.DiscoverySource", null)
+                        .WithMany()
+                        .HasForeignKey("SourceId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Domain.MarketStudy", null)
+                        .WithMany()
+                        .HasForeignKey("StudyId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

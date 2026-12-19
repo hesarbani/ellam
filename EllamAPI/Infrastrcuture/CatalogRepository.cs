@@ -17,10 +17,12 @@ public sealed class CatalogRepository(EllamDbContext db) : ICatalogRepository
     {
         try { return await db.Products.Where(x => x.Id == id && x.Status == ProductStatus.Draft && !db.Opportunities.Any(o => o.ProductId == x.Id)).ExecuteDeleteAsync(ct) == 1; }
         catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 547) { return false; }
+        catch (DbUpdateException ex) when (ex.GetBaseException() is Microsoft.Data.SqlClient.SqlException { Number: 547 }) { return false; }
     }
     public async Task<bool> DeleteOrganizationIfUnreferenced(Guid id, CancellationToken ct)
     {
         try { return await db.Organizations.Where(x => x.Id == id && x.MergedIntoOrganizationId == null && !db.Contacts.Any(c => c.OrganizationId == x.Id) && !db.Opportunities.Any(o => o.OrganizationId == x.Id)).ExecuteDeleteAsync(ct) == 1; }
         catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 547) { return false; }
+        catch (DbUpdateException ex) when (ex.GetBaseException() is Microsoft.Data.SqlClient.SqlException { Number: 547 }) { return false; }
     }
 }

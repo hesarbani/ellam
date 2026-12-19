@@ -4,6 +4,8 @@ from urllib.parse import urlsplit, unquote
 import re
 import json
 import math
+from .business_images import business_images
+from .identified_business import structured_category
 
 
 def extract_explicit_detail(html: str, source_url: str) -> dict:
@@ -48,7 +50,7 @@ def extract_explicit_detail(html: str, source_url: str) -> dict:
                 self.h1 = True
             if iran and tag == 'span' and attrs.get('id') == 'FirstNameLabel2':
                 self.capture = ['span', []]
-            if asnaf and tag == 'a' and self.h1 and attrs.get('href', '').rstrip('/') == path.rstrip('/'):
+            if asnaf and tag == 'a' and self.h1 and (attrs.get('href') or '').rstrip('/') == path.rstrip('/'):
                 self.capture = ['a', []]
             if iran and tag == 'a' and attrs.get('id') == 'WebSiteLink':
                 value = attrs.get('href', '')
@@ -122,7 +124,9 @@ def _extract_behtarino(html, source):
                 node = json.loads(raw)
                 if not isinstance(node, dict) or node.get('@type') != 'LocalBusiness':
                     return
-                identity = urlsplit(node.get('@id', ''))
+                if not isinstance(node.get('@id'), str):
+                    return
+                identity = urlsplit(node['@id'])
                 if (identity.scheme != 'https' or identity.hostname != 'behtarino.com'
                         or identity.username is not None or identity.password is not None
                         or identity.port not in (None, 443) or identity.query or identity.fragment
@@ -142,7 +146,7 @@ def _extract_behtarino(html, source):
     name = clean(node.get('name'), 150)
     if not name:
         return {}
-    result = {'business_name': name}
+    result = {'business_name': name, '_structured_category': structured_category(node), 'phones': []}
     address = node.get('address')
     if isinstance(address, dict):
         result['address'] = '، '.join(filter(None, (clean(address.get(k), 200) for k in ('addressRegion', 'addressLocality', 'streetAddress', 'postalCode'))))[:500]
@@ -158,18 +162,7 @@ def _extract_behtarino(html, source):
     email = clean(node.get('email'), 254)
     if email:
         result['email'] = email
-    images = node.get('image')
-    if isinstance(images, str):
-        images = [images]
-    if isinstance(images, list):
-        for item in images:
-            try:
-                url = urlsplit(item) if isinstance(item, str) and len(item) <= 1000 else None
-                if url and url.scheme in ('http', 'https') and url.hostname and url.username is None and url.password is None and url.port != 0:
-                    result['image_url'] = item
-                    break
-            except ValueError:
-                continue
+    result.update(business_images(node.get('image')))
     geo = node.get('geo') if isinstance(node.get('geo'), dict) else {}
     for key, maximum in (('latitude', 90), ('longitude', 180)):
         value = geo.get(key)

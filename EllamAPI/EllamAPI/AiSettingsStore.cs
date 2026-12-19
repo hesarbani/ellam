@@ -25,14 +25,17 @@ public sealed class AiSettingsStore
     public async Task<AiConnectionSettings?> GetForAnalysisAsync(CancellationToken ct)
     {
         await Gate.WaitAsync(ct);
-        try { return await ReadAsync(ct); }
+        try {
+            var stored = await ReadAsync(ct);
+            return BusinessPageAiAnalyzer.IsProviderAllowed(stored, false) ? stored : null;
+        }
         finally { Gate.Release(); }
     }
 
     public async Task<AiSettingsView> SaveAsync(AiSettingsInput input, CancellationToken ct)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("AI settings require Windows DPAPI.");
-        if (input.Provider is not ("OpenAI" or "Ollama" or "OpenAICompatible") || string.IsNullOrWhiteSpace(input.Model) || input.Model.Length > 128 ||
+        if (input.Provider is not ("Ollama" or "OpenAICompatible") || string.IsNullOrWhiteSpace(input.Model) || input.Model.Length > 128 ||
             input.Model.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-' && c != '_' && c != '.' && (input.Provider == "OpenAI" || (c != ':' && c != '/'))))
             throw new ArgumentException("ارائه‌دهنده یا نام مدل معتبر نیست.");
         if (input.ApiKey is not null && (input.ApiKey.Length is < 1 or > 512 || input.ApiKey.Any(c => c <= 32 || c >= 127)))
@@ -46,13 +49,20 @@ public sealed class AiSettingsStore
                 throw new ArgumentException("فقط نشانی خصوصی شبکه یا لوکال مجاز است.");
             localAddress = $"http://{ip}:{input.LocalPort}" + (input.Provider == "OpenAICompatible" ? "/v1" : "");
         }
+        var embedding = string.IsNullOrWhiteSpace(input.EmbeddingModel) ? null : input.EmbeddingModel.Trim();
+        if (embedding != null && (input.Provider != "Ollama" || localAddress == null ||
+            !new Uri(localAddress).IsLoopback || embedding.Length > 128 ||
+            embedding.Any(c => !char.IsAsciiLetterOrDigit(c) && !"._-:/".Contains(c)) ||
+            embedding.Contains("cloud", StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("برای جستجوی معنایی یک مدل محلی Ollama روی همین سرور انتخاب کنید.");
         await Gate.WaitAsync(ct);
         try
         {
             var existing = await ReadAsync(ct);
-            var key = input.Provider is "OpenAI" or "OpenAICompatible" ? input.ApiKey ?? (existing?.Provider == input.Provider ? existing.ApiKey : null) : null;
+            var sameEndpoint = existing?.Provider == input.Provider && existing?.LocalAddress == localAddress;
+            var key = input.Provider is "OpenAI" or "OpenAICompatible" ? input.ApiKey ?? (sameEndpoint ? existing?.ApiKey : null) : null;
             if (input.Provider == "OpenAI" && key is null) throw new ArgumentException("کلید API لازم است.");
-            var settings = new AiConnectionSettings(input.Provider, input.Model, key, localAddress);
+            var settings = new AiConnectionSettings(input.Provider, input.Model, key, localAddress, embedding);
             var plaintext = JsonSerializer.SerializeToUtf8Bytes(settings);
             byte[] ciphertext;
             try { ciphertext = ProtectedData.Protect(plaintext, Entropy, DataProtectionScope.CurrentUser); }
@@ -66,7 +76,7 @@ public sealed class AiSettingsStore
                 File.Move(temporary, path, true);
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
-            return new AiSettingsView(settings.Provider, settings.Model, settings.ApiKey is not null, input.LocalIp, input.LocalPort);
+            return new AiSettingsView(settings.Provider, settings.Model, settings.ApiKey is not null, input.LocalIp, input.LocalPort, embedding);
         }
         finally { Gate.Release(); }
     }
@@ -91,7 +101,7 @@ public sealed class AiSettingsStore
     }
 }
 
-public sealed record AiSettingsInput(string Provider, string Model, string? ApiKey, string? LocalIp, int? LocalPort);
-public sealed record AiSettingsView(string? Provider, string? Model, bool HasApiKey, string? LocalIp, int? LocalPort);
+public sealed record AiSettingsInput(string Provider, string Model, string? ApiKey, string? LocalIp, int? LocalPort, string? EmbeddingModel = null);
+public sealed record AiSettingsView(string? Provider, string? Model, bool HasApiKey, string? LocalIp, int? LocalPort, string? EmbeddingModel = null);
 // Internal use only. Never serialize this record in an API response or logs.
-public sealed record AiConnectionSettings(string Provider, string Model, string? ApiKey, string? LocalAddress);
+public sealed record AiConnectionSettings(string Provider, string Model, string? ApiKey, string? LocalAddress, string? EmbeddingModel = null);

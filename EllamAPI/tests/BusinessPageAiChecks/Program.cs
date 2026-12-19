@@ -21,7 +21,7 @@ Reject(Response(new { suggestions = Array.Empty<object>() }, true, "length"), pa
 Reject("{}"u8.ToArray(), page);
 Reject(new byte[65537], page);
 var openAi = new AiConnectionSettings("OpenAI", "test-model", "test-key", null);
-if (BusinessPageAiAnalyzer.IsProviderAllowed(openAi, false) || !BusinessPageAiAnalyzer.IsProviderAllowed(openAi, true)) throw new Exception("External transfer consent was not enforced.");
+if (BusinessPageAiAnalyzer.IsProviderAllowed(openAi, false) || BusinessPageAiAnalyzer.IsProviderAllowed(openAi, true)) throw new Exception("Cloud provider accepted.");
 if (BusinessPageAiAnalyzer.IsProviderAllowed(new AiConnectionSettings("Ollama", "test", null, "http://8.8.8.8:11434"), false) ||
     !BusinessPageAiAnalyzer.IsProviderAllowed(new AiConnectionSettings("Ollama", "test", null, "http://127.0.0.1:11434"), false)) throw new Exception("Local address restriction failed.");
 try { await new BusinessPageAiAnalyzer(new AiSettingsStore()).AnalyzeAsync(page, openAi, false, CancellationToken.None); throw new Exception("External request was allowed without consent."); }
@@ -31,6 +31,20 @@ if (BusinessPageAiAnalyzer.ParseResponse(openAiResult, page, "OpenAI").Single().
 var compatible = JsonSerializer.SerializeToUtf8Bytes(new { choices = new[] { new { finish_reason = "stop", message = new { content = JsonSerializer.Serialize(new { suggestions = new[] { new { key = "city", value = "تهران", evidence = "تهران، خیابان آزادی" } } }) } } } });
 if (BusinessPageAiAnalyzer.ParseResponse(compatible, page, "OpenAICompatible").Single().Value != "تهران") throw new Exception("Compatible response rejected.");
 if (!BusinessPageAiAnalyzer.IsProviderAllowed(new AiConnectionSettings("OpenAICompatible", "test", "local", "http://192.168.1.70:8000/v1"), false) || BusinessPageAiAnalyzer.IsProviderAllowed(new AiConnectionSettings("OpenAICompatible", "test", "local", "http://8.8.8.8:8000/v1"), false)) throw new Exception("Compatible provider scope validation failed.");
+foreach (var (key, value) in new[] {
+    ("longitude", "۱۸۱"), ("latitude", "-90.01"), ("email", "not-mail"),
+    ("phone", "1211"), ("website", "javascript:alert(1)"), ("imageUrl", "https://user:pass@example.com/")
+})
+    Reject(Response(new { suggestions = new[] { new { key, value, evidence = value } } }), value);
+foreach (var (key, value) in new[] {
+    ("longitude", "۵۱٫۴۲"), ("latitude", "-90.00"), ("phone", "+۹۸ ۲۱ ۱۲۳۴۵۶۷۸"),
+    ("email", "info@example.test"), ("website", "https://example.test/clinic")
+})
+{
+    var item = Response(new { suggestions = new[] { new { key, value, evidence = value } } });
+    if (BusinessPageAiAnalyzer.ParseResponse(item, value).Single().Value != value) throw new Exception("Verbatim evidence changed");
+}
+Reject(Response(new { suggestions = new[] { new { key="city", value=page, evidence=page, extra=true } } }), page);
 Console.WriteLine("BusinessPageAiChecks passed.");
 
 // The parser tests use no settings, network, database or real model.

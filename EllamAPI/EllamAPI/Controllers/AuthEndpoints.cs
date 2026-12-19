@@ -12,17 +12,35 @@ public static class AuthEndpoints
     internal const int MaxUsernameLength = 256;
     internal const int MaxPasswordLength = 1024;
 
+    // Caller holds the same transaction lock used for login and owner actions.
+    // Previously issued sessions must not become usable when a temporary lock expires.
+    private static async Task RecordFailure(UserManager<IdentityUser> users, IdentityUser user, EllamDbContext db, CancellationToken ct)
+    {
+        if (!(await users.AccessFailedAsync(user)).Succeeded || !await users.IsLockedOutAsync(user)) return;
+        var now = DateTimeOffset.UtcNow;
+        await db.AuthSessions.Where(s => s.UserId == user.Id && s.RevokedAt == null && s.ExpiresAt > now)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.RevokedAt, now), ct);
+        db.AccountAuditEvents.Add(new AccountAuditEvent { ActorId = "system", TargetUserId = user.Id, Action = "AccountLocked" });
+        await db.SaveChangesAsync(ct);
+    }
+
     public static void MapAuthEndpoints(this WebApplication app, string issuer, string audience, string jwtKey)
     {
 var sessionLifetimeDays = Math.Clamp(app.Configuration.GetValue("Authentication:SessionLifetimeDays", 7), 1, 30);
 var auth = app.MapGroup("/api/v1/auth");
 auth.MapPost("/login", async (LoginRequest request, UserManager<IdentityUser> users, EllamDbContext db, HttpContext context) => {
     if (string.IsNullOrWhiteSpace(request.Username) || request.Username.Length > MaxUsernameLength || string.IsNullOrEmpty(request.Password) || request.Password.Length > MaxPasswordLength) return Results.Unauthorized();
+    if ((!app.Environment.IsDevelopment() || app.Configuration.GetValue<bool>("Authentication:SharedLoginLimit")) &&
+        !await SharedLoginLimit.Admit(db,context,jwtKey))
+    {
+        context.Response.Headers.RetryAfter = "60";
+        return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+    }
     await using var transaction = await db.Database.BeginTransactionAsync(context.RequestAborted);
     await UserManagementEndpoints.LockAccountsAsync(db, context.RequestAborted);
     var user = await users.FindByNameAsync(request.Username);
     if (user is null || await users.IsLockedOutAsync(user)) return Results.Unauthorized();
-    if (!await users.CheckPasswordAsync(user, request.Password)) { await users.AccessFailedAsync(user); await transaction.CommitAsync(context.RequestAborted); return Results.Unauthorized(); }
+    if (!await users.CheckPasswordAsync(user, request.Password)) { await RecordFailure(users,user,db,context.RequestAborted); await transaction.CommitAsync(context.RequestAborted); return Results.Unauthorized(); }
     await users.ResetAccessFailedCountAsync(user); var roles = await users.GetRolesAsync(user);
     var sessionId = Guid.NewGuid(); var claims = new List<Claim> { new(JwtRegisteredClaimNames.Sub, user.Id), new(ClaimTypes.Name, user.UserName ?? ""), new(JwtRegisteredClaimNames.Jti, sessionId.ToString()) }; claims.AddRange(roles.Select(role => new Claim(ClaimTypes.Role, role)));
     var expiry = DateTime.UtcNow.AddDays(sessionLifetimeDays); db.AuthSessions.Add(new AuthSession { Id = sessionId, UserId = user.Id, ExpiresAt = expiry }); await db.SaveChangesAsync(); await transaction.CommitAsync(context.RequestAborted); var token = new JwtSecurityToken(issuer, audience, claims, expires: expiry, signingCredentials: new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)), SecurityAlgorithms.HmacSha256));
@@ -57,7 +75,7 @@ auth.MapPost("/change-password", async (ChangePasswordRequest request, HttpConte
         return Results.BadRequest(new { error = "گذرواژه نمی‌تواند بیش از ۱۰۲۴ نویسه باشد." });
     if (!await users.CheckPasswordAsync(user, request.CurrentPassword))
     {
-        await users.AccessFailedAsync(user);
+        await RecordFailure(users,user,db,ct);
         await transaction.CommitAsync(ct);
         return Results.BadRequest(new { error = "گذرواژه فعلی یا گذرواژه جدید معتبر نیست." });
     }

@@ -1,4 +1,5 @@
 "use client";
+import { audienceLabel } from "@/config/navigation";
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -137,8 +138,8 @@ export function ContactPermissionsPage() {
   }
 
   return <main className="page-content">
-    <div className="breadcrumbs"><Link href="/">پیشخوان</Link> / بانک اطلاعاتی / رضایت و منع تماس</div>
-    <div className="page-heading"><div><div className="eyebrow"><span/> بانک اطلاعاتی</div><h1>رضایت و منع تماس</h1><p>ثبت و مشاهده سابقه مجوز هر مخاطب برای کانال و هدف مشخص.</p></div></div>
+    <div className="breadcrumbs"><Link href="/">پیشخوان</Link> / {audienceLabel} / رضایت و منع تماس</div>
+    <div className="page-heading"><div><div className="eyebrow"><span/> {audienceLabel}</div><h1>رضایت و منع تماس</h1><p>ثبت و مشاهده سابقه مجوز هر مخاطب برای کانال و هدف مشخص.</p></div></div>
     <div className="notice"><div><strong>ثبت مستندات واقعی الزامی است</strong><p>وجود اطلاعات تماس یا ثبت مجوز به‌تنهایی اجازه اجرای کمپین نیست. منع تماس کلی نیز جداگانه اعمال می‌شود.</p></div></div>
     {error && !eventDialogOpen && <div className="notice" role="alert">{error}</div>}
     {message && <div className="notice" role="status">{message}</div>}

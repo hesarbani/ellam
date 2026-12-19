@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Camera, ClipboardList, Globe, Mail, MessageCircle, MessageSquare, MessagesSquare, PenLine, Phone, Plus, RefreshCw, Search, Send, Smartphone, Webhook, X } from "lucide-react";
 import { apiFetch, API_URL } from "@/lib/api";
 import css from "./channel-manager.module.css";
+import { SmsComposer } from "./sms-composer";
 
 const providers = [
   ["WhatsApp", "واتساپ", MessageCircle, "#168356"],
@@ -78,7 +79,7 @@ function Editor({ draft: { account, type }, busy, error, close, save }: {
 
 function Setup({ account }: {account: Account}) {
   const site = ["WebForm", "LiveChat"].includes(account.type);
-  const url = site ? window.location.origin + "/connect/" + account.id : API_URL + "/api/v1/communications/hooks/" + account.id;
+  const url = site ? window.location.origin + "/connect/" + account.id : (API_URL || window.location.origin) + "/api/v1/communications/hooks/" + account.id;
   return <details className={css.setup}>
     <summary>راهنمای اتصال</summary>
     {site ? <>
@@ -114,6 +115,11 @@ export function WhatsAppMedia() {
 }
 
 function Compose({ account, close, sent }: { account: Account; close: () => void; sent: (message: string) => void }) {
+  if (account.type === "Sms") return <SmsComposer name={account.name} base={path + "/" + account.id} close={close} sent={sent}/>;
+  return <GeneralComposer account={account} close={close} sent={sent}/>;
+}
+
+function GeneralComposer({ account, close, sent }: { account: Account; close: () => void; sent: (message: string) => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [requestId, setRequestId] = useState("");
   const [busy, setBusy] = useState(false);

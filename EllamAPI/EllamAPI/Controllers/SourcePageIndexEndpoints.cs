@@ -23,7 +23,8 @@ public static class SourcePageIndexEndpoints
             }
             var total = await query.CountAsync(ct);
             var items = await query.OrderByDescending(x => x.LastObservedAt).ThenBy(x => x.Id)
-                .Skip((p - 1) * size).Take(size).ToListAsync(ct);
+                .Skip((p - 1) * size).Take(size)
+                .Select(x => new { x.Id, x.SourceId, x.LastRunId, x.Url, x.UrlHash, x.Title, x.PageType, x.HttpStatus, x.ContentType, x.FirstObservedAt, x.LastObservedAt, hasSnapshot = x.PublicObservationJson != null }).ToListAsync(ct);
             return Results.Ok(new { items, totalCount = total, page = p, pageSize = size });
         });
     }

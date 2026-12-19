@@ -8,7 +8,6 @@ type Policy = { automationAvailable: boolean; enabled: boolean; provider: string
 
 export function SourceAiAutomation({ sourceId }: { sourceId: string }) {
   const [policy, setPolicy] = useState<Policy | null>(null);
-  const [allowExternalTransfer, setAllowExternalTransfer] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -32,7 +31,7 @@ export function SourceAiAutomation({ sourceId }: { sourceId: string }) {
     if (!policy || busy) return;
     setBusy(true); setError(""); setMessage("");
     try {
-      const response = await apiFetch(base, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled, allowExternalTransfer: enabled && allowExternalTransfer, revision: policy.revision }) });
+      const response = await apiFetch(base, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled, allowExternalTransfer: false, revision: policy.revision }) });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
         if (response.status === 409) {
@@ -42,7 +41,7 @@ export function SourceAiAutomation({ sourceId }: { sourceId: string }) {
         throw new Error(body?.error || body?.detail || (response.status === 403 ? "نقش شما مجوز تغییر این تنظیم را ندارد." : "ذخیره تنظیم انجام نشد."));
       }
       const result: Policy = await response.json();
-      setPolicy(result); setAllowExternalTransfer(false);
+      setPolicy(result);
       setMessage(result.enabled ? "تحلیل خودکار این منبع فعال شد." : "تحلیل خودکار این منبع غیرفعال شد.");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "اتصال به سرور برقرار نشد."); }
     finally { setBusy(false); }
@@ -55,8 +54,7 @@ export function SourceAiAutomation({ sourceId }: { sourceId: string }) {
     {policy && <>
       <p>وضعیت: {policy.enabled ? "فعال" : "غیرفعال"}{policy.provider && <> — ارائه‌دهنده: <span dir="ltr">{policy.provider}</span>، مدل: <span dir="ltr">{policy.model}</span></>}</p>
       {!policy.automationAvailable && <p>تحلیل خودکار در سرور در دسترس نیست؛ فعال‌سازی تا آماده شدن این قابلیت ممکن نخواهد بود.</p>}
-      {policy.enabled && policy.externalTransferAuthorized && <p>انتقال محتوای صفحات به ارائه‌دهنده خارجی برای این منبع مجاز شده است.</p>}
-      {!policy.enabled && <label><input type="checkbox" checked={allowExternalTransfer} onChange={(event) => setAllowExternalTransfer(event.target.checked)} disabled={busy || !policy.automationAvailable} /> انتقال محتوای صفحات این منبع به ارائه‌دهنده خارجی و هزینه احتمالی آن را می‌پذیرم. برای مدل محلی نیازی به این اجازه نیست.</label>}
+      <p>تحلیل فقط روی نسخهٔ داخلی با مدل محلی انجام می‌شود.</p>
       <div className="dialog-actions"><button type="button" className="button button-secondary" disabled={busy || (!policy.enabled && !policy.automationAvailable)} onClick={() => void save(!policy.enabled)}>{busy ? "در حال ذخیره..." : policy.enabled ? "غیرفعال کردن تحلیل خودکار" : "فعال کردن تحلیل خودکار"}</button></div>
     </>}
     {error && <p className="form-error" role="alert">{error}</p>}{message && <p role="status">{message}</p>}

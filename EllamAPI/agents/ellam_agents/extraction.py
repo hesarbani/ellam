@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 import json
 import re
 import math
+from .business_images import business_images
 from .business_detail import extract_explicit_detail
 from .balad_detail import extract_balad_contact_fields
 from .identified_business import extract_identified_business
@@ -94,7 +95,7 @@ class _ObservationParser(HTMLParser):
                     geo = node.get("geo") if isinstance(node.get("geo"), dict) else {}
                     self.business_data = {"business_name": clean(node.get("name"), 150), "address": address[:500],
                                           "website": clean(node.get("url"), 1000), "email": clean(node.get("email"), 254),
-                                          "image_url": clean(node.get("image"), 1000),
+                                          **business_images(node.get("image")),
                                           "latitude": coordinate(geo.get("latitude", node.get("latitude")), 90),
                                           "longitude": coordinate(geo.get("longitude", node.get("longitude")), 180)}
                     values = node.get("telephone", [])
@@ -240,19 +241,26 @@ def extract_observation(html: str, source_url: str) -> dict:
     explicit_detail = extract_explicit_detail(html, source_url)
     identified_detail = extract_identified_business(html, source_url) if not explicit_detail and not balad_detail else {}
     identified_phones = identified_detail.pop('_structured_phones', [])
-    identified_category = identified_detail.pop('_structured_category', None)
+    identified_category = (identified_detail or explicit_detail).pop('_structured_category', None)
     phones = sorted((set() if balad_detail else parser.telephones) | (parser.structured_telephones if parser.business_count == 1 else set()))
+    # A source-specific detail may also contain an unrelated directory operator.
+    # Do not fill missing fields from that operator's structured metadata.
+    if explicit_detail:
+        phones = sorted(parser.telephones)
+    path_phone = None
     # Asnafyab publishes the contact number in the detail page's numeric path.
     # Use it only after the page itself identifies one business via its self-link;
     # keep the digits exactly as published, without inventing an area code.
     if (hostname.lower().rstrip('.') == 'asnafyab.ir' and explicit_detail
             and re.fullmatch(r'/(?:[0-9]{8}|[0-9]{10,11})/?', parsed_url.path)):
-        phones = sorted(set(phones) | {parsed_url.path.strip('/')})
+        path_phone = parsed_url.path.strip('/')
+        phones = sorted(set(phones) | {path_phone})
     if identified_detail:
         phones = sorted({phone for value in identified_phones if (phone := normalize_phone(value))})
     title = " ".join(" ".join(parser.title_parts).split())
     if not title and parser.meta_title:
         title = " ".join(parser.meta_title.split())
+    generic = parser.business_count == 1 and not (explicit_detail or identified_detail)
     result = {
         "source_url": source_url,
         "title": title[:300],
@@ -266,10 +274,10 @@ def extract_observation(html: str, source_url: str) -> dict:
         "phones": phones,
         # Conflicting labels remain unresolved rather than guessing which
         # business, category, or advertised item is the intended one.
-        "category": next(iter(parser.categories)) if parser.business_count == 1 and len(parser.categories) == 1 and not parser.has_unsupported_category else None,
+        "category": next(iter(parser.categories)) if generic and len(parser.categories) == 1 and not parser.has_unsupported_category else None,
         "contact_permission": "unknown",
         "storage_permission": "requires_policy_check",
-        **(parser.business_data if parser.business_count == 1 else {}),
+        **(parser.business_data if generic else {}),
         **identified_detail,
         **explicit_detail,
     }
@@ -278,4 +286,18 @@ def extract_observation(html: str, source_url: str) -> dict:
     if identified_category:
         result['category'] = identified_category
         result['category_paths'] = [[{'name': identified_category, 'url': None}]]
+    result['phone_evidence'] = []
+    for phone in result['phones']:
+        if phone == path_phone:
+            kind = 'source_path'
+        elif identified_detail or 'phones' in explicit_detail:
+            kind = 'structured'
+        elif iran_ad or (balad_detail and phone not in parser.structured_telephones):
+            kind = 'detail'
+        elif phone in parser.telephones:
+            kind = 'tel'
+        else:
+            kind = 'structured'
+        result['phone_evidence'].append({'phone': phone, 'kind': kind})
+    result['category_evidence'] = [{'name': result['category'], 'kind': 'structured'}] if result['category'] else []
     return result

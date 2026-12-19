@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Text.Json;
 using Application;
 using Domain;
@@ -8,9 +8,20 @@ using Infrastrcuture;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 
+// SQL Server and the application can observe different clock ticks immediately after enqueue.
+static async Task<JobLease?> ClaimReady(SqlJobQueue queue, string kind, TimeSpan duration, bool safe)
+{
+    for (var attempt = 0; attempt < 20; attempt++)
+    {
+        if (await queue.ClaimAsync(kind, duration, safe) is { } lease) return lease;
+        await Task.Delay(25);
+    }
+    return null;
+}
+var server = args.Contains("--localdb") ? @"(localdb)\MSSQLLocalDB" : "localhost";
 var name = "EllamStructureTest_" + Guid.NewGuid().ToString("N");
 var dir = Path.Combine(Path.GetTempPath(), name);
-var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server=localhost;Database={name};Trusted_Connection=True;TrustServerCertificate=True").Options;
+var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server={server};Database={name};Trusted_Connection=True;TrustServerCertificate=True").Options;
 await using var db = new EllamDbContext(options);
 try {
  await db.Database.MigrateAsync();
@@ -26,7 +37,7 @@ try {
  if(ids.Count!=6) throw new Exception("Combined analysis did not enqueue");
  var duplicate=await SiteStructureEnqueue.TryEnqueueAsync(db,Guid.NewGuid(),source,"https://example.com/profile/0",default);
  if(duplicate!=ids[0]) throw new Exception("Idempotency failed");
- var queue=new SqlJobQueue(db); var lease=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("No job claimed");
+ var queue=new SqlJobQueue(db); var lease=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("No job claimed");
  var fake=new FakeHandler(); var preview=new FakePreview(); var handler=new SiteStructureHandler(db,preview,settings,new WebsiteStructureAiAnalyzer(fake));
  var result=await handler.HandleAsync(lease,default);
  if(preview.Calls!=30 || fake.SampleCount!=27) throw new Exception("Expected 27 training pages and three independent holdout pages");
@@ -37,7 +48,7 @@ try {
  await queue.CompleteAsync(lease);
  var changed=await db.Set<SiteStructurePolicy>().SingleAsync(); changed.Revision++; await db.SaveChangesAsync();
  await using (var tx=await db.Database.BeginTransactionAsync()) { await SiteStructureEnqueue.TryEnqueueAsync(db,Guid.NewGuid(),source,"https://example.com/profile/0",default); await tx.CommitAsync(); }
- var next=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("No second job");
+ var next=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("No second job");
  fake.Callback=async () => { await using var other=new EllamDbContext(options); var policy=await other.Set<SiteStructurePolicy>().SingleAsync(); policy.Enabled=false; policy.Revision++; await other.SaveChangesAsync(); };
  await handler.HandleAsync(next,default);
  if(await db.Set<SiteStructureProposal>().CountAsync()!=1) throw new Exception("Revoked policy saved proposal");
@@ -48,7 +59,7 @@ try {
  await using (var other=new EllamDbContext(options)) { var expired=await other.QueuedJobs.SingleAsync(x=>x.Id==next.Id); expired.Status=QueuedJobStatus.DeadLetter; await other.SaveChangesAsync(); }
  db.ChangeTracker.Clear(); changed=await db.Set<SiteStructurePolicy>().SingleAsync(); changed.Revision++; await db.SaveChangesAsync();
  await using (var tx=await db.Database.BeginTransactionAsync()) { await SiteStructureEnqueue.TryEnqueueAsync(db,Guid.NewGuid(),source,"https://example.com/profile/0",default); await tx.CommitAsync(); }
- var valid=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("No validation job");
+ var valid=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("No validation job");
  fake.Callback=null;
  foreach (var status in new[] { 429, 403 }) {
    preview.ErrorStatus=status; var beforeCalls=preview.Calls; var beforeModel=fake.Calls;
@@ -64,12 +75,12 @@ try {
  for(var i=0;i<5;i++) db.IndexedSourcePages.Add(new IndexedSourcePage { SourceId=source.Id, LastRunId=crawlRun.Id, Url=$"https://example.com/listing/{i}", UrlHash=CrawlHandler.Hash($"https://example.com/listing/{i}"), HttpStatus=200, PageType="Listing", LastObservedAt=DateTimeOffset.UtcNow.AddMinutes(2) });
  await db.SaveChangesAsync();
  await using (var tx=await db.Database.BeginTransactionAsync()) { await SiteStructureEnqueue.TryEnqueueAsync(db,Guid.NewGuid(),source,"https://example.com/profile/0",default,force:true); await tx.CommitAsync(); }
- var mixed=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("No mixed-scope job");
+ var mixed=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("No mixed-scope job");
  preview.Mixed=true;
  var mixedResult=await handler.HandleAsync(mixed,default);
  if(mixedResult.Failure is not null || fake.SampleCount!=27) throw new Exception("Physician details were not preferred or unrelated listing samples reached the provider.");
  await queue.CompleteAsync(mixed);
- var listing=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Separate listing analysis was not queued.");
+ var listing=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Separate listing analysis was not queued.");
  preview.VerifyDestinations=true;
  var listingResult=await handler.HandleAsync(listing,default);
  if(listingResult.Failure is not null || fake.SampleCount!=2) throw new Exception("Listing training/holdout separation failed.");
@@ -81,9 +92,9 @@ try {
  // recognize as a business must never activate the new listing version.
  db.ChangeTracker.Clear(); changed=await db.Set<SiteStructurePolicy>().SingleAsync(); changed.Revision++; await db.SaveChangesAsync();
  await using (var tx=await db.Database.BeginTransactionAsync()) { await SiteStructureEnqueue.TryEnqueueAsync(db,Guid.NewGuid(),source,"https://example.com/profile/0",default,force:true); await tx.CommitAsync(); }
- var newDetail=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Missing detail job");
+ var newDetail=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Missing detail job");
  await queue.CompleteAsync(newDetail);
- var rejectedListing=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Missing listing rejection job");
+ var rejectedListing=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Missing listing rejection job");
  preview.RejectDestination=true; preview.DestinationCalls=0;
  var rejectedResult=await handler.HandleAsync(rejectedListing,default);
  if(rejectedResult.Failure is not null) throw new Exception("Rejection analysis failed unexpectedly.");
@@ -102,7 +113,7 @@ try {
  for(var i=0;i<15;i++) { var u=$"https://legacy.example/profile/{i}"; db.IndexedSourcePages.Add(new IndexedSourcePage { SourceId=legacySource.Id, LastRunId=legacyRun.Id, Url=u, UrlHash=CrawlHandler.Hash(u), HttpStatus=200, PageType="BusinessDetail", LastObservedAt=DateTimeOffset.UtcNow }); }
  await db.SaveChangesAsync();
  await using (var tx=await db.Database.BeginTransactionAsync()) { await SiteStructureEnqueue.TryEnqueueAsync(db,legacyRun.Id,legacySource,"https://legacy.example/profile/0",default,force:true); await tx.CommitAsync(); }
- var legacyLease=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Legacy migration fixture missing");
+ var legacyLease=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Legacy migration fixture missing");
  var legacyResult=await handler.HandleAsync(legacyLease,default);
  if(legacyResult.Failure is not null) throw new Exception("Legacy scope activation failed: "+legacyResult.ErrorCode);
  db.ChangeTracker.Clear();
@@ -117,14 +128,21 @@ try {
  for(var i=0;i<10;i++) { var u=$"https://unknown.example/other{i}"; db.IndexedSourcePages.Add(new IndexedSourcePage { SourceId=unknownSource.Id, LastRunId=unknownRun.Id, Url=u, UrlHash=CrawlHandler.Hash(u), HttpStatus=200, PageType=null, LastObservedAt=DateTimeOffset.UtcNow }); }
  await db.SaveChangesAsync();
  await using (var tx=await db.Database.BeginTransactionAsync()) { await SiteStructureEnqueue.TryEnqueueAsync(db,unknownRun.Id,unknownSource,"https://unknown.example/unknown/0",default,force:true); await tx.CommitAsync(); }
- var unknownLease=await queue.ClaimAsync(SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Unknown fixture missing");
+ var unknownLease=await ClaimReady(queue, SiteStructureHandler.Kind,TimeSpan.FromMinutes(2),true) ?? throw new Exception("Unknown fixture missing");
  var unknownResult=await handler.HandleAsync(unknownLease,default);
  if(unknownResult.Failure is not null) throw new Exception("Unknown type analysis failed: "+unknownResult.ErrorCode);
  var classified=await db.Set<SiteStructureProposal>().AsNoTracking().SingleAsync(x=>x.JobId==unknownLease.Id);
  if(classified.PageType!="Listing" || classified.ValidationCode!="VALIDATED" || !await db.WebsiteProfileVersions.AnyAsync(x=>x.Id==classified.ProfileId && x.IsActive)) throw new Exception("Unknown type was not independently classified and validated.");
  Console.WriteLine("SiteStructure SQL checks passed: migration, bounded enqueue, deduplication, inactive proposal, in-flight consent revocation and expired lease fencing.");
 } finally { await db.Database.EnsureDeletedAsync(); if(Directory.Exists(dir)) Directory.Delete(dir,true); }
-sealed class FakePreview:IDiscoveryPreview {
+sealed class FakePreview:IDiscoveryPreview, IStoredPages
+{
+    public async Task<StoredPage> Read(Guid sourceId, string url, CancellationToken ct) =>
+        new(await Fetch(url, new Uri(url).Host, ct), DateTimeOffset.UtcNow);
+    public Task<StructurePreviewObservation> Structure(Guid sourceId, string url, CancellationToken ct) =>
+        FetchForStructure(url, new Uri(url).Host, ct);
+    public Task<PreviewObservation> Profile(Guid sourceId, string url, bool allLinks, string rules, CancellationToken ct) =>
+        ((IDiscoveryPreview)this).FetchForProfile(url, new Uri(url).Host, allLinks, rules, ct);
  public int Calls; public int DestinationCalls; public bool Good; public bool Mixed; public bool VerifyDestinations; public bool RejectDestination; public int? ErrorStatus;
  public Task<PreviewObservation> Fetch(string url,string host,CancellationToken ct) { DestinationCalls++; var recognized = !RejectDestination || DestinationCalls != 1; return Task.FromResult(new PreviewObservation(url,"Fixture",[],null,"unknown","unknown",BusinessName:recognized ? "Independent business" : null,IsBusinessDetail:recognized)); }
  public Task<PreviewObservation> FetchForProfile(string url,string host,bool allLinks,string rules,CancellationToken ct) { if(url.Contains("/listing/",StringComparison.Ordinal) || url.Contains("/unknown/",StringComparison.Ordinal)) { var link=new Uri(url).GetLeftPart(UriPartial.Authority)+"/profile/"+new Uri(url).Segments[^1]; return Task.FromResult(new PreviewObservation(url,"Fixture",[],null,"unknown","unknown",CategoryListingLinks:VerifyDestinations ? null : [new(link)],ProfileLinkValues:new() { ["detail_link"]=[new("",link)] })); } if (!Good) return Task.FromResult(new PreviewObservation(url,"Fixture",[],null,"unknown","unknown")); var id=new Uri(url).Segments[^1]; var name="Business "+id; var phone="02112345678"; var entity=new PreviewStructuredEntity("organization",url,[new("name",name,null,name,"jsonld",null),new("telephone",phone,null,phone,"jsonld",null)]); var json=JsonSerializer.Serialize(new { @type="LocalBusiness", name, telephone=phone }).Replace("\"type\"", "\"@type\""); return Task.FromResult(new PreviewObservation(url,"Fixture",[],null,"unknown","unknown", StructuredEntities:[entity], ProfileJsonDocuments:[json])); }

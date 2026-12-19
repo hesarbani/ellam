@@ -1,30 +1,23 @@
-[CmdletBinding()]
+﻿[CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)] [string] $Server,
     [Parameter(Mandatory)] [string] $Database,
-    [Parameter(Mandatory)] [string] $BackupDirectory
+    [Parameter(Mandatory)] [string] $BackupDirectory,
+    [switch] $NoCompression
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Database -notmatch '^[A-Za-z0-9_-]{1,128}$') { throw 'Database name contains unsupported characters.' }
-$resolvedDirectory = [System.IO.Path]::GetFullPath($BackupDirectory)
-if (-not (Test-Path -LiteralPath $resolvedDirectory -PathType Container)) {
-    New-Item -ItemType Directory -Path $resolvedDirectory | Out-Null
-}
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$backupPath = Join-Path $resolvedDirectory "$Database-$stamp.bak"
-$backupSql = $backupPath.Replace("'", "''")
-$sqlcmd = Get-Command sqlcmd -ErrorAction Stop
-
-if ($env:ELLAM_SQL_PASSWORD) {
-    if ([string]::IsNullOrWhiteSpace($env:ELLAM_SQL_USER)) { throw 'ELLAM_SQL_USER is required when ELLAM_SQL_PASSWORD is set.' }
-    $previousSqlcmdPassword = $env:SQLCMDPASSWORD
-    try {
-        $env:SQLCMDPASSWORD = $env:ELLAM_SQL_PASSWORD
-        & $sqlcmd.Source -S $Server -d master -U $env:ELLAM_SQL_USER -b -Q "BACKUP DATABASE [$Database] TO DISK = N'$backupSql' WITH COPY_ONLY, COMPRESSION, CHECKSUM, INIT, STATS = 10; RESTORE VERIFYONLY FROM DISK = N'$backupSql' WITH CHECKSUM;"
-    } finally { $env:SQLCMDPASSWORD = $previousSqlcmdPassword }
-} else {
-    & $sqlcmd.Source -S $Server -d master -E -b -Q "BACKUP DATABASE [$Database] TO DISK = N'$backupSql' WITH COPY_ONLY, COMPRESSION, CHECKSUM, INIT, STATS = 10; RESTORE VERIFYONLY FROM DISK = N'$backupSql' WITH CHECKSUM;"
-}
-if ($LASTEXITCODE -ne 0) { throw "SQL backup/verification failed with exit code $LASTEXITCODE." }
-Write-Output "Verified backup created: $backupPath"
+. "$PSScriptRoot/DatabaseCommon.ps1"
+if ($Database -notmatch '\A[A-Za-z0-9_-]{1,128}\z') { throw 'Invalid database name.' }
+$directory = Get-EllamBackupPath $BackupDirectory
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
+$path = [IO.Path]::Combine($directory, "$Database-$stamp-$([guid]::NewGuid().ToString('N')).bak")
+if (!$PSCmdlet.ShouldProcess("$Server/$Database", "Create verified backup $path")) { return }
+$connection = Open-EllamMaintenanceConnection $Server
+try {
+    $edition = Invoke-EllamMaintenanceSql $connection "SELECT CAST(SERVERPROPERTY('EngineEdition') AS int) AS Engine"
+    $compression = if ($NoCompression -or $edition.Engine -eq 4) { 'NO_COMPRESSION' } else { 'COMPRESSION' }
+    $null = Invoke-EllamMaintenanceSql $connection "BACKUP DATABASE [$Database] TO DISK=@path WITH COPY_ONLY,$compression,CHECKSUM,NOINIT;" @{path=$path}
+    $null = Invoke-EllamMaintenanceSql $connection 'RESTORE VERIFYONLY FROM DISK=@path WITH CHECKSUM;' @{path=$path}
+    [pscustomobject]@{ Database=$Database; BackupPath=$path; Verified=$true; VerifiedAtUtc=[DateTime]::UtcNow }
+} finally { $connection.Dispose() }

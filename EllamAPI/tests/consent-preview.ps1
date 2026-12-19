@@ -1,3 +1,5 @@
+param([switch]$LocalDB)
+$server = if ($LocalDB) { '(localdb)\MSSQLLocalDB' } else { 'localhost' }
 $ErrorActionPreference = 'Stop'
 $api = Join-Path (Split-Path -Parent $PSScriptRoot) 'EllamAPI'
 $testDb = 'EllamConsentPreview_' + [guid]::NewGuid().ToString('N')
@@ -7,7 +9,7 @@ $process = $null
 $saved = @{}
 foreach ($name in @('ConnectionStrings__Ellam','Jwt__Key','ASPNETCORE_ENVIRONMENT','Bootstrap__Username','Bootstrap__Password')) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
-    $env:ConnectionStrings__Ellam = "Server=localhost;Database=$testDb;Trusted_Connection=True;TrustServerCertificate=True"
+    $env:ConnectionStrings__Ellam = "Server=$server;Database=$testDb;Trusted_Connection=True;TrustServerCertificate=True"
     $env:Jwt__Key = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
     $env:ASPNETCORE_ENVIRONMENT = 'Development'
     $env:Bootstrap__Username = 'preview-owner'
@@ -16,7 +18,7 @@ try {
     try {
         & dotnet run --no-build --no-launch-profile -- --initialize *> $null
         if ($LASTEXITCODE -ne 0) { throw 'Test database initialization failed.' }
-        $process = Start-Process -FilePath 'dotnet' -ArgumentList @('bin\Debug\net9.0\EllamAPI.dll','--urls','http://127.0.0.1:5142') -WorkingDirectory $api -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError $err
+        $process = Start-Process -FilePath 'dotnet' -ArgumentList @('bin\Debug\net10.0\EllamAPI.dll','--urls','http://127.0.0.1:5142') -WorkingDirectory $api -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError $err
         $ready = $false
         for ($i = 0; $i -lt 80; $i++) { if ($process.HasExited) { throw 'Test API exited.' }; try { if ((Invoke-WebRequest 'http://127.0.0.1:5142/health' -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200) { $ready = $true; break } } catch { Start-Sleep -Milliseconds 250 } }
         if (!$ready) { throw 'Test API did not start.' }
@@ -68,7 +70,7 @@ try {
     if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force; $process.WaitForExit() }
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
     if ($testDb -notmatch '^EllamConsentPreview_[a-f0-9]{32}$') { throw 'Unexpected database name; refusing cleanup.' }
-    $connection = [System.Data.SqlClient.SqlConnection]::new('Server=localhost;Database=master;Trusted_Connection=True;TrustServerCertificate=True')
+    $connection = [System.Data.SqlClient.SqlConnection]::new("Server=$server;Database=master;Trusted_Connection=True;TrustServerCertificate=True")
     try { $connection.Open(); $command = $connection.CreateCommand(); $command.CommandText = "IF DB_ID('$testDb') IS NOT NULL BEGIN ALTER DATABASE [$testDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$testDb]; END"; [void]$command.ExecuteNonQuery() } finally { $connection.Dispose() }
     Remove-Item -LiteralPath $log,$err -ErrorAction SilentlyContinue
 }

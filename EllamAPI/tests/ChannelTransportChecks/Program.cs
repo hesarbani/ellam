@@ -52,6 +52,9 @@ Require(JsonDocument.Parse(handler.Body).RootElement.GetProperty("action").GetSt
 Require(await Run("Webhook",message) == "mock");
 var signature = HMACSHA256.HashData(Encoding.UTF8.GetBytes(config["BridgeSecret"]!),Encoding.UTF8.GetBytes(handler.Timestamp + "." + handler.Body));
 Require(handler.Signature == Convert.ToHexStringLower(signature));
+var requestId = Guid.NewGuid();
+Require(await Run("Sms",message with { RequestId = requestId }) == "mock");
+Require(JsonDocument.Parse(handler.Body).RootElement.GetProperty("requestId").GetGuid() == requestId);
 foreach (var bad in new[] { """{"ok":false}""", """{"ok":true}""", "mock-token" })
 {
     handler.Reply = bad;

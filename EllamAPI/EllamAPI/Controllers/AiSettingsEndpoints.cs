@@ -9,7 +9,7 @@ public static class AiSettingsEndpoints
     {
         var group = app.MapGroup("/api/v1/settings/ai").RequireAuthorization(p => p.RequireRole(AppRoles.Owner));
         group.MapGet("/", async (AiSettingsStore store, CancellationToken ct) => {
-            try { var s = await store.GetForAnalysisAsync(ct); var local = s?.LocalAddress is null ? null : new Uri(s.LocalAddress); return Results.Ok(new AiSettingsView(s?.Provider, s?.Model, s?.ApiKey is not null, local?.Host, local?.Port)); }
+            try { var s = await store.GetForAnalysisAsync(ct); var local = s?.LocalAddress is null ? null : new Uri(s.LocalAddress); return Results.Ok(new AiSettingsView(s?.Provider, s?.Model, s?.ApiKey is not null, local?.Host, local?.Port, s?.EmbeddingModel)); }
             catch (Exception ex) when (IsStorageFailure(ex)) { return Results.Problem("دسترسی به تنظیمات امن هوش مصنوعی ممکن نیست؛ حساب سرویس و دسترسی پوشه را بررسی کنید.", statusCode: 503); }
         });
         group.MapPut("/", async (AiSettingsInput input, AiSettingsStore store, CancellationToken ct) => {
@@ -21,13 +21,13 @@ public static class AiSettingsEndpoints
             try { await store.DeleteAsync(ct); return Results.NoContent(); }
             catch (Exception ex) when (IsStorageFailure(ex)) { return Results.Problem("حذف تنظیمات ممکن نیست.", statusCode: 503); }
         });
-        group.MapPost("/test", async (AiSettingsStore store, CancellationToken ct) => {
+        group.MapPost("/test", async (AiSettingsStore store, LocalEmbeddings embeddings, CancellationToken ct) => {
             try
             {
                 var settings = await store.GetForAnalysisAsync(ct);
                 if (settings is null) return Results.Conflict(new { error = "ابتدا تنظیمات و کلید را ذخیره کنید." });
                 // Fixed host, no redirects or proxy: a user cannot redirect the key to an arbitrary endpoint.
-                using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false };
+                using var handler = new InternalModelHandler();
                 using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
                 using var request = settings.Provider == "Ollama"
                     ? new HttpRequestMessage(HttpMethod.Post, (settings.LocalAddress ?? "http://127.0.0.1:11434") + "/api/show") { Content = System.Net.Http.Json.JsonContent.Create(new { model = settings.Model }) }
@@ -44,10 +44,23 @@ public static class AiSettingsEndpoints
                     using var doc = System.Text.Json.JsonDocument.Parse(buffer.ToArray());
                     if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != System.Text.Json.JsonValueKind.Array || !data.EnumerateArray().Any(x => x.TryGetProperty("id", out var id) && id.GetString() == settings.Model)) return Results.Json(new { success = false, error = "مدل تنظیم‌شده در فهرست مدل‌های سرور پیدا نشد." }, statusCode: 502);
                 }
+                if (settings.Provider == "Ollama") {
+                    if (response.Content.Headers.ContentLength > 4194304) return Results.Problem(statusCode:502);
+                    await response.Content.LoadIntoBufferAsync(4194304, ct);
+                    using var model = await response.Content.ReadFromJsonAsync<System.Text.Json.JsonDocument>(ct);
+                    if (model == null || !model.RootElement.TryGetProperty("capabilities", out var features) ||
+                        features.ValueKind != System.Text.Json.JsonValueKind.Array ||
+                        !features.EnumerateArray().Any(f => f.GetString() == "completion"))
+                        return Results.Json(new { error = "مدل انتخاب‌شده توانایی تولید متن را اعلام نکرد." }, statusCode:502);
+                    if (settings.EmbeddingModel != null) {
+                        var vectors = await embeddings.Encode(settings, ["آزمون دانش محصول"],ct);
+                        return Results.Ok(new { success = true, dimensions = vectors[0].Length });
+                    }
+                }
                 return Results.Ok(new { success = true });
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException || IsStorageFailure(ex))
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException or System.Text.Json.JsonException or InvalidOperationException || IsStorageFailure(ex))
             { return Results.Problem("آزمایش اتصال ممکن نشد؛ شبکه، کلید، مدل و تنظیمات سرویس را بررسی کنید.", statusCode: 503); }
         });
     }

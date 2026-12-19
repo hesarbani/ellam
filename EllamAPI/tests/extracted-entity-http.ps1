@@ -15,7 +15,7 @@ try {
     $env:Bootstrap__Username = 'profile-owner'
     $env:Bootstrap__Password = 'Test!' + [guid]::NewGuid().ToString('N') + 'A9'
     $env:Logging__LogLevel__Default = 'Warning'
-    $dll = "bin\$Configuration\net9.0\EllamAPI.dll"
+    $dll = "bin\$Configuration\net10.0\EllamAPI.dll"
     Push-Location $api
     try {
         & dotnet $dll --initialize *> $null

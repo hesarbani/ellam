@@ -1,4 +1,5 @@
 "use client";
+import { KnowledgeRetrieval } from "./knowledge-retrieval";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
@@ -83,6 +84,7 @@ export function KnowledgePage() {
         <p>{confirmed.length.toLocaleString("fa-IR")} پاسخ تأییدشده · {pending.toLocaleString("fa-IR")} سؤال بدون پاسخ تأییدشده</p>
         {confirmed.length ? <div className="knowledge-dossier">{confirmed.map((field) => <article className="knowledge-entry" key={field.key}><h3>{field.key.startsWith("ai_") ? field.question : field.label}</h3>{!field.key.startsWith("ai_") && <p>{field.question}</p>}<div className="knowledge-answer">{field.value}</div>{field.updatedAt && <small>آخرین ثبت: {new Date(field.updatedAt).toLocaleString("fa-IR")}</small>}</article>)}</div> : <div className="empty-state">هنوز پاسخی برای این محصول تأیید نشده است. برای افزودن اطلاعات، «ویرایش پاسخ‌ها و سؤال‌ها» را انتخاب کنید.</div>}
       </>}
+      <KnowledgeRetrieval key={selected.id} productId={selected.id}/>
       <KnowledgeDocuments key={`${selected.id}-${documentsRevision}`} productId={selected.id}/>
       <KnowledgeFiles key={selected.id} productId={selected.id} onDraftCreated={() => setDocumentsRevision(current => current + 1)}/>
     </section>}

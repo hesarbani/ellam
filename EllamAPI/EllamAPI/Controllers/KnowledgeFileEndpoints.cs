@@ -13,6 +13,10 @@ public static class KnowledgeFileEndpoints
     public static void MapKnowledgeFileEndpoints(this WebApplication app)
     {
         var group = app.MapGroup("/api/v1/products/{productId:guid}/files").RequireAuthorization(p => p.RequireRole(AppRoles.Owner, AppRoles.Admin));
+        group.AddEndpointFilter(async (context, next) => {
+            try { return await next(context); }
+            catch (KnowledgeExtractionException exception) { return Results.UnprocessableEntity(new { error = exception.Message }); }
+        });
         group.MapGet("/", async (Guid productId, int? page, int? pageSize, EllamDbContext db, CancellationToken ct) => {
             var current = page ?? 1; var size = pageSize ?? 20;
             if (current is < 1 or > 1000000 || size is < 1 or > 100) return Results.BadRequest();
@@ -35,6 +39,7 @@ public static class KnowledgeFileEndpoints
             using var buffer = new MemoryStream(); await file.CopyToAsync(buffer, ct);
             if (buffer.Length != file.Length || buffer.Length > MaxFileSize) return Results.BadRequest();
             var content = buffer.ToArray();
+            await KnowledgeFileTextExtractor.ScanAsync(content, request.HttpContext.RequestServices.GetRequiredService<IConfiguration>(), ct);
             if (!IsSupported(extension, content, out var contentType)) return Results.BadRequest(new { error = "نوع یا ساختار فایل معتبر نیست؛ PDF، PNG، DOCX و XLSX پشتیبانی می‌شوند." });
             var item = new KnowledgeFile { ProductId = productId, FileName = fileName, ContentType = contentType, Content = content, Size = content.Length, UploadedBy = actor };
             db.Add(item);
@@ -45,22 +50,35 @@ public static class KnowledgeFileEndpoints
             var item = await db.Set<KnowledgeFile>().AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && x.ProductId == productId, ct);
             if (item is null) return Results.NotFound();
             context.Response.Headers.XContentTypeOptions = "nosniff";
+            await KnowledgeFileTextExtractor.ScanAsync(item.Content, context.RequestServices.GetRequiredService<IConfiguration>(), ct);
             context.Response.Headers.CacheControl = "no-store";
             return Results.File(item.Content, "application/octet-stream", item.FileName);
         });
-        group.MapPost("/{id:guid}/extract", async (Guid productId, Guid id, EllamDbContext db, IConfiguration configuration, CancellationToken ct) => {
+        group.MapPost("/{id:guid}/extract", async (Guid productId, Guid id, EllamDbContext db, IConfiguration configuration, string? language, bool? includeImages, CancellationToken ct) => {
             var item = await db.Set<KnowledgeFile>().AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && x.ProductId == productId, ct);
             if (item is null) return Results.NotFound();
-            try { var result = await KnowledgeFileTextExtractor.ExtractAsync(item.FileName, item.Content, configuration, ct); return Results.Ok(new { result.Text, result.Notice, item.FileName }); }
+            await KnowledgeFileTextExtractor.ScanAsync(item.Content, configuration, ct);
+            try { var result = await KnowledgeFileTextExtractor.ExtractAsync(item.FileName, item.Content, configuration, ct, language ?? "fas+eng", includeImages ?? false); return Results.Ok(new { result.Text, result.Notice, item.FileName }); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (KnowledgeExtractionException ex) { return Results.UnprocessableEntity(new { error = ex.Message }); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return Results.Problem("خواندن فایل یا ابزار استخراج ممکن نیست.", statusCode: 503); }
         });
-        group.MapPost("/{id:guid}/describe", async (Guid productId, Guid id, EllamDbContext db, AiSettingsStore store, CancellationToken ct) => {
+        group.MapPost("/{id:guid}/describe", async (Guid productId, Guid id, int? page, EllamDbContext db, AiSettingsStore store, HttpRequest request, IConfiguration configuration, CancellationToken ct) => {
+            var confirmation = page.HasValue ? $"{id:D}/{page}" : id.ToString("D");
+            if (request.Headers["X-Ellam-Image-Confirmation"] != confirmation) return Results.BadRequest(new { error = "ارسال تصویر به تأیید صریح نیاز دارد." });
             var item = await db.Set<KnowledgeFile>().AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && x.ProductId == productId, ct);
             if (item is null) return Results.NotFound();
-            if (item.ContentType != "image/png") return Results.BadRequest(new { error = "تحلیل تصویری برای فایل PNG قابل استفاده است." });
-            try { var text = await KnowledgeImageAnalyzer.Analyze(item.Content, store, ct); return Results.Ok(new { text, notice = "این متن پیشنهاد مدل است و ممکن است اشتباه باشد؛ پیش از ثبت و تأیید آن را بررسی کنید." }); }
+            if (item.ContentType != (page.HasValue ? "application/pdf" : "image/png"))
+                return Results.BadRequest(new { error = "یکی از صفحات PDF یا یک تصویر PNG را انتخاب کنید." });
+            await KnowledgeFileTextExtractor.ScanAsync(item.Content, configuration, ct);
+            try {
+                var image = page.HasValue
+                    ? await KnowledgeFileTextExtractor.RenderForVision(item.Content, page.Value, configuration, ct)
+                    : item.Content;
+                var description = await KnowledgeImageAnalyzer.Analyze(image, store, ct);
+                var text = page.HasValue ? $"[تحلیل تصویری صفحه {page}]\n{description}" : description;
+                return Results.Ok(new { text, notice = "این متن پیشنهاد مدل است و ممکن است اشتباه باشد. نمودارها و عددها را پیش از ثبت با منبع تطبیق دهید." });
+            }
             catch (KnowledgeExtractionException ex) { return Results.UnprocessableEntity(new { error = ex.Message }); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException) { return Results.Problem("اتصال به مدل تصویری ممکن نشد؛ تنظیمات و پشتیبانی مدل از تصویر را بررسی کنید.", statusCode: 503); }
@@ -82,7 +100,7 @@ public static class KnowledgeFileEndpoints
     {
         contentType = "application/octet-stream";
         if (extension == ".pdf" && content.AsSpan().StartsWith("%PDF-"u8)) { contentType = "application/pdf"; return true; }
-        if (extension == ".png" && content.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) && content.Length >= 24 && content.AsSpan(12, 4).SequenceEqual("IHDR"u8)) { contentType = "image/png"; return true; }
+        if (extension == ".png" && KnowledgeFileTextExtractor.ValidPng(content)) { contentType = "image/png"; return true; }
         if (extension is not (".docx" or ".xlsx")) return false;
         try {
             using var stream = new MemoryStream(content, writable: false); using var archive = new ZipArchive(stream, ZipArchiveMode.Read);

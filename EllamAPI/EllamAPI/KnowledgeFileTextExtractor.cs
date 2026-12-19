@@ -14,63 +14,151 @@ public static class KnowledgeFileTextExtractor
     private const int MaxText = 50000;
     private const long MaxXmlBytes = 8 * 1024 * 1024;
 
-    public static async Task<ExtractedKnowledge> ExtractAsync(string fileName, byte[] content, IConfiguration configuration, CancellationToken ct)
+
+    private static readonly SemaphoreSlim Workers = new(2);
+
+    // Optional ClamAV clamscan executable. A configured scanner must finish with
+    // exit code zero; neither detections nor scanner failures may pass through.
+    internal static async Task ScanAsync(byte[] content, IConfiguration configuration, CancellationToken ct)
     {
-        var extension = Path.GetExtension(fileName).ToLowerInvariant();
-        if (extension is not (".pdf" or ".png")) return Extract(fileName, content);
-        var executable = configuration[extension == ".pdf" ? "KnowledgeExtraction:PdfToTextPath" : "KnowledgeExtraction:TesseractPath"];
-        if (string.IsNullOrWhiteSpace(executable) || !Path.IsPathFullyQualified(executable) || !File.Exists(executable))
-            throw new KnowledgeExtractionException(extension == ".pdf" ? "برای استخراج PDF ابتدا مسیر ابزار pdftotext روی سرور تنظیم شود؛ PDF اسکن‌شده به OCR نیاز دارد." : "برای خواندن تصویر ابتدا مسیر Tesseract و زبان فارسی روی سرور تنظیم شود.");
-        var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
-        if (extension == ".pdf") { info.ArgumentList.Add("-layout"); info.ArgumentList.Add("-"); info.ArgumentList.Add("-"); }
-        else { info.ArgumentList.Add("stdin"); info.ArgumentList.Add("stdout"); info.ArgumentList.Add("-l"); info.ArgumentList.Add("fas+eng"); var data = configuration["KnowledgeExtraction:TessdataPath"]; if (!string.IsNullOrWhiteSpace(data) && Path.IsPathFullyQualified(data)) { info.ArgumentList.Add("--tessdata-dir"); info.ArgumentList.Add(data); } }
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(90));
-        using var process = new Process { StartInfo = info };
-        try {
-            if (!process.Start()) throw new KnowledgeExtractionException("اجرای ابزار استخراج ممکن نشد.");
-            var write = Task.Run(async () => { await process.StandardInput.BaseStream.WriteAsync(content, timeout.Token); process.StandardInput.Close(); }, timeout.Token);
-            var read = ReadBounded(process.StandardOutput, timeout.Token);
-            var errors = Drain(process.StandardError, timeout.Token);
-            await Task.WhenAll(write, read, errors, process.WaitForExitAsync(timeout.Token));
-            if (process.ExitCode != 0) throw new KnowledgeExtractionException("ابزار استخراج نتوانست فایل را بخواند؛ نصب و زبان‌ها را بررسی کنید.");
-            var text = (await read).Trim();
-            if (extension == ".pdf") return await ExtractPdfPages(content, text, configuration, ct);
-            if (text.Length == 0) throw new KnowledgeExtractionException("متنی در تصویر پیدا نشد.");
-            return new(text, extension == ".pdf" ? "متن PDF استخراج شد؛ ترتیب صفحه‌ها و بخش‌های تصویری را بررسی کنید." : "متن با OCR استخراج شد؛ نتیجه ممکن است خطا داشته باشد و باید بررسی شود.");
-        } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new KnowledgeExtractionException("استخراج در زمان مجاز کامل نشد."); }
-        catch (System.ComponentModel.Win32Exception) { throw new KnowledgeExtractionException("اجرای ابزار استخراج ممکن نشد."); }
-        finally { try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } }
+        var scanner = configuration["KnowledgeExtraction:ClamScanPath"];
+        if (string.IsNullOrWhiteSpace(scanner) && !configuration.GetValue<bool>("KnowledgeExtraction:RequireScan")) return;
+        if (string.IsNullOrWhiteSpace(scanner) || !Path.IsPathFullyQualified(scanner) || !File.Exists(scanner))
+            throw new KnowledgeExtractionException("مسیر ابزار بررسی سلامت فایل روی سرور تنظیم نشده است.");
+        if (!await Workers.WaitAsync(TimeSpan.FromSeconds(2), ct))
+            throw new KnowledgeExtractionException("ابزار بررسی فایل مشغول است. کمی بعد دوباره تلاش کنید.");
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(90));
+        try { await RunBinary(scanner, ["--no-summary", "--alert-exceeds-max=yes", "-"], content, 8192, limit.Token); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is KnowledgeExtractionException or IOException or UnauthorizedAccessException or OperationCanceledException or System.ComponentModel.Win32Exception)
+        {
+            throw new KnowledgeExtractionException("بررسی سلامت فایل موفق نبود. فایل و وضعیت ابزار ضدبدافزار را بررسی کنید.");
+        }
+        finally { Workers.Release(); }
     }
-    private static async Task<ExtractedKnowledge> ExtractPdfPages(byte[] pdf, string wholeDocumentText, IConfiguration configuration, CancellationToken ct)
+
+    internal static bool ValidPng(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < 57 || !bytes.StartsWith(new byte[]{137,80,78,71,13,10,26,10}) ||
+            !bytes.Slice(12,4).SequenceEqual("IHDR"u8)) return false;
+        int width = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(bytes[16..]);
+        int height = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(bytes[20..]);
+        if (width is <= 0 or > 12000 || height is <= 0 or > 12000 || (long)width * height > 24000000) return false;
+        bool pixels = false;
+        for (int i = 8; i <= bytes.Length - 12;)
+        {
+            int length = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(bytes[i..]);
+            if (length < 0 || length > bytes.Length-i-12) return false;
+            var kind = bytes.Slice(i+4,4);
+            if (kind.SequenceEqual("IHDR"u8) && (i != 8 || length != 13)) return false;
+            if (kind.SequenceEqual("IDAT"u8) && length > 0) pixels = true;
+            if (kind.SequenceEqual("IEND"u8)) return pixels && length == 0 && i+12 == bytes.Length;
+            i += 12 + length;
+        }
+        return false;
+    }
+
+    public static async Task<ExtractedKnowledge> ExtractAsync(string fileName, byte[] content, IConfiguration configuration, CancellationToken ct, string language = "fas+eng", bool includeImages = false)
+    {
+        if (language is not ("fas" or "eng" or "fas+eng")) throw new KnowledgeExtractionException("زبان OCR معتبر نیست.");
+        if (!await Workers.WaitAsync(TimeSpan.FromSeconds(2), ct))
+            throw new KnowledgeExtractionException("پردازش فایل‌های دیگر در جریان است. کمی بعد دوباره تلاش کنید.");
+        try
+        {
+            var extension = Path.GetExtension(fileName).ToLowerInvariant();
+            if (extension == ".pdf") return await ExtractPdfPages(content, configuration, ct, language, includeImages);
+            if (extension != ".png") return Extract(fileName, content);
+            if (!ValidPng(content)) throw new KnowledgeExtractionException("ساختار یا ابعاد تصویر معتبر نیست.");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(90));
+            var text = await Recognize(content, configuration, language, timeout.Token);
+            if (text.Length == 0) throw new KnowledgeExtractionException("متنی در تصویر پیدا نشد.");
+            return new(text, "متن با OCR استخراج شد. نتیجه را پیش از تأیید بررسی کنید.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new KnowledgeExtractionException("استخراج در زمان مجاز کامل نشد.");
+        }
+        finally { Workers.Release(); }
+    }
+
+    public static async Task<byte[]> RenderForVision(byte[] pdf, int page, IConfiguration configuration, CancellationToken ct)
+    {
+        if (page is < 1 or > 100 || !pdf.AsSpan().StartsWith("%PDF-"u8))
+            throw new KnowledgeExtractionException("فایل یا شماره صفحه معتبر نیست.");
+        if (!await Workers.WaitAsync(TimeSpan.FromSeconds(2), ct))
+            throw new KnowledgeExtractionException("پردازش فایل دیگری در جریان است.");
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(45));
+            var renderer = Tool(configuration, "KnowledgeExtraction:PdfToPpmPath");
+            var number = page.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var image = await RunBinary(renderer, ["-f", number, "-l", number, "-singlefile", "-scale-to", "1600", "-png", "-"],
+                pdf, 5 * 1024 * 1024, timeout.Token);
+            if (!ValidPng(image)) throw new KnowledgeExtractionException("تصویر صفحه ایجاد نشد. شمارهٔ صفحه را بررسی کنید.");
+            return image;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new KnowledgeExtractionException("زمان تبدیل صفحه به تصویر پایان یافت.");
+        }
+        finally { Workers.Release(); }
+    }
+
+    private static async Task<string> Recognize(byte[] image, IConfiguration configuration, string language, CancellationToken ct)
+    {
+        var ocr = Tool(configuration, "KnowledgeExtraction:TesseractPath");
+        var data = configuration["KnowledgeExtraction:TessdataPath"];
+        string[] args = ["stdin", "stdout", "-l", language];
+        if (!string.IsNullOrWhiteSpace(data))
+        {
+            if (!Path.IsPathFullyQualified(data) || language.Split('+').Any(code => !File.Exists(Path.Combine(data, code + ".traineddata"))))
+                throw new KnowledgeExtractionException("داده‌های زبان انتخابی Tesseract در مسیر تعیین‌شده پیدا نشدند.");
+            args = [..args,"--tessdata-dir",data];
+        }
+        var result = Encoding.UTF8.GetString(await RunBinary(ocr, args, image, 4*MaxText, ct)).Trim();
+        if (result.Length > MaxText) throw new KnowledgeExtractionException("متن OCR بیش از ۵۰۰۰۰ نویسه است.");
+        return result;
+    }
+
+    private static async Task<ExtractedKnowledge> ExtractPdfPages(byte[] pdf, IConfiguration configuration, CancellationToken ct, string language, bool includeImages)
     {
         var info = configuration["KnowledgeExtraction:PdfInfoPath"];
         var render = configuration["KnowledgeExtraction:PdfToPpmPath"];
         var ocr = configuration["KnowledgeExtraction:TesseractPath"];
-        // Keep ordinary text extraction usable on servers that have only pdftotext configured.
-        if (string.IsNullOrWhiteSpace(info) || !Path.IsPathFullyQualified(info) || !File.Exists(info))
-            return wholeDocumentText.Length == 0 ? await ExtractScannedPdf(pdf, configuration, ct) : new(wholeDocumentText, "متن PDF استخراج شد؛ صفحات اسکن‌شده یا تصویری ممکن است در متن نباشند.");
-
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(5));
         try
         {
+            if (string.IsNullOrWhiteSpace(info) || !Path.IsPathFullyQualified(info) || !File.Exists(info))
+            {
+                if (includeImages) throw new KnowledgeExtractionException("برای OCR همهٔ صفحات، مسیر pdfinfo را تنظیم کنید.");
+                var text = Encoding.UTF8.GetString(await RunBinary(Tool(configuration, "KnowledgeExtraction:PdfToTextPath"),
+                    ["-layout", "-enc", "UTF-8", "-", "-"], pdf, 4 * MaxText, timeout.Token)).Trim();
+                if (text.Length == 0) throw new KnowledgeExtractionException("برای OCR فایل اسکن‌شده مسیر pdfinfo را تنظیم کنید.");
+                if (text.Length > MaxText) throw new KnowledgeExtractionException("متن PDF بیش از ۵۰۰۰۰ نویسه است.");
+                return new(text, "متن PDF استخراج شد. برای شناسایی صفحات اسکن‌شده مسیر pdfinfo را تنظیم کنید.");
+            }
             var metadata = Encoding.UTF8.GetString(await RunBinary(info, ["-"], pdf, 65536, timeout.Token));
             var match = System.Text.RegularExpressions.Regex.Match(metadata, @"(?m)^Pages:\s*(\d+)\s*$");
             if (!match.Success || !int.TryParse(match.Groups[1].Value, out var pages) || pages is < 1 or > 100)
                 throw new KnowledgeExtractionException("PDF باید بین ۱ تا ۱۰۰ صفحه داشته باشد.");
 
+            if (includeImages && pages > 20) throw new KnowledgeExtractionException("برای OCR همهٔ صفحات، فایل را به قسمت‌های حداکثر ۲۰ صفحه‌ای تقسیم کنید.");
             var result = new StringBuilder();
             var ocrPages = 0;
             var pagesWithoutOcr = 0;
             for (var page = 1; page <= pages; page++)
             {
-                var args = new[] { "-layout", "-f", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-l", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-", "-" };
+                var args = new[] { "-layout", "-enc", "UTF-8", "-f", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-l", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-", "-" };
                 var pageText = Encoding.UTF8.GetString(await RunBinary(Tool(configuration, "KnowledgeExtraction:PdfToTextPath"), args, pdf, 4 * MaxText, timeout.Token)).Trim();
                 if (!string.IsNullOrWhiteSpace(pageText))
                 {
                     Append(result, $"[صفحه {page}]");
                     Append(result, pageText);
-                    continue;
+                    if (!includeImages) continue;
                 }
 
                 if (string.IsNullOrWhiteSpace(render) || !Path.IsPathFullyQualified(render) || !File.Exists(render) || string.IsNullOrWhiteSpace(ocr) || !Path.IsPathFullyQualified(ocr) || !File.Exists(ocr))
@@ -79,12 +167,9 @@ public static class KnowledgeFileTextExtractor
                     continue;
                 }
                 if (++ocrPages > 20) throw new KnowledgeExtractionException("حداکثر ۲۰ صفحه تصویری در هر PDF قابل OCR است.");
-                var image = await RunBinary(render, ["-f", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-l", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-r", "150", "-png", "-"], pdf, 20 * 1024 * 1024, timeout.Token);
-                var data = configuration["KnowledgeExtraction:TessdataPath"];
-                var ocrArgs = !string.IsNullOrWhiteSpace(data) && Path.IsPathFullyQualified(data)
-                    ? new[] { "stdin", "stdout", "-l", "fas+eng", "--tessdata-dir", data }
-                    : new[] { "stdin", "stdout", "-l", "fas+eng" };
-                var scannedText = Encoding.UTF8.GetString(await RunBinary(ocr, ocrArgs, image, 4 * MaxText, timeout.Token)).Trim();
+                var image = await RunBinary(render, ["-f", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-l", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-singlefile", "-scale-to", "2500", "-png", "-"], pdf, 20 * 1024 * 1024, timeout.Token);
+                var scannedText = await Recognize(image, configuration, language, timeout.Token);
+                if (scannedText.Length == 0) pagesWithoutOcr++;
                 if (!string.IsNullOrWhiteSpace(scannedText))
                 {
                     Append(result, $"[صفحه {page}، OCR]");
@@ -95,35 +180,14 @@ public static class KnowledgeFileTextExtractor
             var notice = ocrPages > 0
                 ? "متن PDF و OCR صفحات تصویری استخراج شد؛ متن OCR ممکن است خطا داشته باشد و باید پیش از تأیید بررسی شود."
                 : "متن صفحه‌به‌صفحه PDF استخراج شد؛ متن را پیش از تأیید بررسی کنید.";
-            if (pagesWithoutOcr > 0) notice += $" OCR برای {pagesWithoutOcr} صفحهٔ بدون متن در دسترس نبود؛ کامل بودن این صفحه‌ها را بررسی کنید.";
+            if (includeImages) notice += " متن OCR هر صفحه را با متن اصلی تطبیق دهید و بخش‌های تکراری را حذف کنید.";
+            if (pagesWithoutOcr > 0) notice += $" از {pagesWithoutOcr} صفحه متنی به دست نیامد. کامل بودن این صفحه‌ها را بررسی کنید.";
             return new(result.ToString(), notice);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             throw new KnowledgeExtractionException("پردازش PDF در زمان مجاز کامل نشد.");
         }
-    }
-    private static async Task<ExtractedKnowledge> ExtractScannedPdf(byte[] pdf, IConfiguration configuration, CancellationToken ct)
-    {
-        var info = Tool(configuration, "KnowledgeExtraction:PdfInfoPath");
-        var render = Tool(configuration, "KnowledgeExtraction:PdfToPpmPath");
-        var ocr = Tool(configuration, "KnowledgeExtraction:TesseractPath");
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromMinutes(5));
-        try {
-            var metadata = Encoding.UTF8.GetString(await RunBinary(info, ["-"], pdf, 65536, timeout.Token));
-            var match = System.Text.RegularExpressions.Regex.Match(metadata, @"(?m)^Pages:\s*(\d+)\s*$");
-            if (!match.Success || !int.TryParse(match.Groups[1].Value, out var pages) || pages is < 1 or > 20) throw new KnowledgeExtractionException("PDF اسکن‌شده باید حداکثر ۲۰ صفحه داشته باشد.");
-            var result = new StringBuilder();
-            for (var page = 1; page <= pages; page++) {
-                var image = await RunBinary(render, ["-f", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-l", page.ToString(System.Globalization.CultureInfo.InvariantCulture), "-r", "150", "-png", "-"], pdf, 20 * 1024 * 1024, timeout.Token);
-                var data = configuration["KnowledgeExtraction:TessdataPath"];
-                var args = !string.IsNullOrWhiteSpace(data) && Path.IsPathFullyQualified(data) ? new[] { "stdin", "stdout", "-l", "fas+eng", "--tessdata-dir", data } : new[] { "stdin", "stdout", "-l", "fas+eng" };
-                var text = Encoding.UTF8.GetString(await RunBinary(ocr, args, image, 4 * MaxText, timeout.Token)).Trim();
-                if (!string.IsNullOrWhiteSpace(text)) { Append(result, $"[صفحه {page}]"); Append(result, text); }
-            }
-            if (result.Length == 0) throw new KnowledgeExtractionException("متنی در صفحات اسکن‌شده پیدا نشد.");
-            return new(result.ToString(), "متن صفحات اسکن‌شده با OCR استخراج شد؛ پیش از تأیید، خطاهای تشخیص و ترتیب متن را بررسی کنید.");
-        } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new KnowledgeExtractionException("پردازش PDF اسکن‌شده در زمان مجاز کامل نشد."); }
     }
     private static string Tool(IConfiguration configuration, string key)
     {
@@ -134,25 +198,32 @@ public static class KnowledgeFileTextExtractor
     private static async Task<byte[]> RunBinary(string executable, string[] arguments, byte[] input, int maxBytes, CancellationToken ct)
     {
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        start.WorkingDirectory = Path.GetDirectoryName(executable)!;
+        // Never forward application credentials to a document processor.
+        start.Environment.Clear();
+        foreach (string key in new[] { "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "TESSDATA_PREFIX" })
+            if (Environment.GetEnvironmentVariable(key) is { } value) start.Environment[key] = value;
+        start.Environment["OMP_THREAD_LIMIT"] = "2";
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         using var process = new Process { StartInfo = start };
         try {
             if (!process.Start()) throw new KnowledgeExtractionException("اجرای ابزار استخراج ممکن نشد.");
-            var writer = Task.Run(async () => { await process.StandardInput.BaseStream.WriteAsync(input, ct); process.StandardInput.Close(); }, ct);
+            using var cancellation = ct.Register(() => {
+                try { process.Kill(entireProcessTree: true); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            });
+            var writer = Task.Run(async () => {
+                try { await process.StandardInput.BaseStream.WriteAsync(input, ct); }
+                finally { process.StandardInput.Close(); }
+            }, ct);
             var stderr = Drain(process.StandardError, ct);
             using var output = new MemoryStream();
-            var reader = Task.Run(async () => { var buffer = new byte[8192]; int count; while ((count = await process.StandardOutput.BaseStream.ReadAsync(buffer, ct)) > 0) { if (output.Length + count > maxBytes) throw new KnowledgeExtractionException("خروجی ابزار بیش از حد مجاز است."); await output.WriteAsync(buffer.AsMemory(0, count), ct); } }, ct);
+            var reader = Task.Run(async () => { var buffer = new byte[8192]; int count; while ((count = await process.StandardOutput.BaseStream.ReadAsync(buffer, ct)) > 0) { if (output.Length + count > maxBytes) { process.Kill(entireProcessTree: true); throw new KnowledgeExtractionException("خروجی ابزار بیش از حد مجاز است."); } await output.WriteAsync(buffer.AsMemory(0, count), ct); } }, ct);
             await Task.WhenAll(writer, stderr, reader, process.WaitForExitAsync(ct));
             if (process.ExitCode != 0) throw new KnowledgeExtractionException("پردازش فایل با ابزار OCR انجام نشد.");
             return output.ToArray();
         } catch (System.ComponentModel.Win32Exception) { throw new KnowledgeExtractionException("اجرای ابزار استخراج ممکن نشد."); }
         finally { try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } }
-    }
-    private static async Task<string> ReadBounded(StreamReader reader, CancellationToken ct)
-    {
-        var result = new StringBuilder(); var buffer = new char[2048]; int read;
-        while ((read = await reader.ReadAsync(buffer.AsMemory(), ct)) > 0) { if (result.Length + read > MaxText) throw new KnowledgeExtractionException("متن استخراج‌شده بیش از ۵۰۰۰۰ نویسه است؛ فایل را به بخش‌های کوچک‌تر تقسیم کنید."); result.Append(buffer, 0, read); }
-        return result.ToString();
     }
     private static async Task Drain(StreamReader reader, CancellationToken ct) { var buffer = new char[1024]; while (await reader.ReadAsync(buffer.AsMemory(), ct) > 0) { } }
 
@@ -210,7 +281,7 @@ public static class KnowledgeFileTextExtractor
     }
     private static void Append(StringBuilder builder, string value)
     {
-        if (value.Length > MaxText - builder.Length - 1) throw new KnowledgeExtractionException("متن استخراج‌شده بیش از ۵۰۰۰۰ نویسه است؛ فایل را به بخش‌های کوچک‌تر تقسیم کنید.");
+        if (value.Length > MaxText - builder.Length - Environment.NewLine.Length) throw new KnowledgeExtractionException("متن استخراج‌شده بیش از ۵۰۰۰۰ نویسه است؛ فایل را به بخش‌های کوچک‌تر تقسیم کنید.");
         builder.AppendLine(value);
     }
 }

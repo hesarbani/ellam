@@ -90,7 +90,7 @@ def run(source_id: str) -> int:
                 args=['--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'])
             try:
                 context.route('**/*', lambda route: _observation_request_allowed(route, guard))
-                context.on('response', lambda response: guard.observe_response(response.url, response.status))
+                context.on('response', guard.observe_browser_response)
                 context.route_web_socket('**/*', lambda ws: ws.close())
                 page = context.pages[0] if context.pages else context.new_page()
                 navigator = ContinuousNavigation(page, guard)

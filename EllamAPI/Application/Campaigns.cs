@@ -2,9 +2,9 @@ using Domain;
 using System.Text.Json;
 namespace Application;
 
-public sealed record CampaignInput(string Name, string? Product, string? Audience, string? Goal, string? Channel, decimal? Budget, DateOnly? StartsOn, DateOnly? EndsOn, int? Revision = null, Guid? ProductId = null, DateTimeOffset? ProductUpdatedAt = null, string? Purpose = null, PermissionChannel? DeliveryChannel = null, string? MessageContent = null, Guid? AudienceSegmentId = null);
+public sealed record CampaignInput(string Name, string? Product, string? Audience, string? Goal, string? Channel, decimal? Budget, DateOnly? StartsOn, DateOnly? EndsOn, int? Revision = null, Guid? ProductId = null, DateTimeOffset? ProductUpdatedAt = null, string? Purpose = null, PermissionChannel? DeliveryChannel = null, string? MessageContent = null, Guid? AudienceSegmentId = null, bool AllowSmsPreparation = false);
 public sealed record CampaignPreview(Guid CampaignId, int Revision, string Status, IReadOnlyList<string> MissingFields, IReadOnlyList<string> ActivationBlockers, bool CanSubmitForReview);
-public sealed record CampaignDraftSnapshot(Guid CampaignId, int DraftRevision, string Name, string Product, string Audience, string Goal, string Channel, decimal? Budget, DateOnly? StartsOn, DateOnly? EndsOn, Guid? ProductId = null, string Purpose = "", PermissionChannel? DeliveryChannel = null, string MessageContent = "", DateTimeOffset? ProductUpdatedAt = null, Guid? AudienceSegmentId = null);
+public sealed record CampaignDraftSnapshot(Guid CampaignId, int DraftRevision, string Name, string Product, string Audience, string Goal, string Channel, decimal? Budget, DateOnly? StartsOn, DateOnly? EndsOn, Guid? ProductId = null, string Purpose = "", PermissionChannel? DeliveryChannel = null, string MessageContent = "", DateTimeOffset? ProductUpdatedAt = null, Guid? AudienceSegmentId = null, bool AllowSmsPreparation = false);
 public sealed record CampaignReviewHistoryItem(Guid EventId, int ReviewRevision, string ActorId, DateTimeOffset OccurredAt, CampaignDraftSnapshot? Snapshot, bool ContentReviewAcknowledged);
 public interface ICampaignReviewHistory
 {
@@ -27,7 +27,7 @@ public sealed class CampaignCommands(ICampaignRepository repository)
     public async Task<Campaign> Create(CampaignInput input, CancellationToken ct) { var campaign = new Campaign(); Apply(campaign, input); await repository.Add(campaign, ct); return campaign; }
     public async Task<Campaign?> Update(Guid id, CampaignInput input, CancellationToken ct) { var item = await repository.Find(id, ct); if (item is null || item.Status != CampaignStatus.Draft || item.Revision != input.Revision) return null; Apply(item, input); item.Revision++; await repository.Save(ct); return item; }
     public async Task<bool> Delete(Guid id, int expectedRevision, CancellationToken ct) { var item = await repository.Find(id, ct); if (item is null || item.Status != CampaignStatus.Draft || item.Revision != expectedRevision || await repository.HasEvents(id, ct)) return false; await repository.Delete(item, ct); return true; }
-    private static void Apply(Campaign c, CampaignInput i) { c.Name = i.Name.Trim(); c.Product = i.Product?.Trim() ?? ""; c.Audience = i.Audience?.Trim() ?? ""; c.AudienceSegmentId = i.AudienceSegmentId; c.Goal = i.Goal?.Trim() ?? ""; c.Channel = i.Channel?.Trim() ?? ""; c.DeliveryChannel = i.DeliveryChannel; c.Purpose = i.Purpose?.Trim() ?? ""; c.ProductId = i.ProductId; c.ProductUpdatedAt = i.ProductUpdatedAt; c.MessageContent = i.MessageContent?.Trim() ?? ""; c.Budget = i.Budget; c.StartsOn = i.StartsOn; c.EndsOn = i.EndsOn; }
+    private static void Apply(Campaign c, CampaignInput i) { c.ProviderMode = i.AllowSmsPreparation ? "manual-sms" : "sandbox"; c.Name = i.Name.Trim(); c.Product = i.Product?.Trim() ?? ""; c.Audience = i.Audience?.Trim() ?? ""; c.AudienceSegmentId = i.AudienceSegmentId; c.Goal = i.Goal?.Trim() ?? ""; c.Channel = i.Channel?.Trim() ?? ""; c.DeliveryChannel = i.DeliveryChannel; c.Purpose = i.Purpose?.Trim() ?? ""; c.ProductId = i.ProductId; c.ProductUpdatedAt = i.ProductUpdatedAt; c.MessageContent = i.MessageContent?.Trim() ?? ""; c.Budget = i.Budget; c.StartsOn = i.StartsOn; c.EndsOn = i.EndsOn; }
     public async Task<(Campaign? Item, string? Error)> SubmitForReview(Guid id, int expectedRevision, string actorId, CancellationToken ct)
     {
         var item = await repository.Find(id, ct);
@@ -35,7 +35,7 @@ public sealed class CampaignCommands(ICampaignRepository repository)
         if (item.Status != CampaignStatus.Draft || item.Revision != expectedRevision) return (null, "وضعیت یا نسخه کمپین تغییر کرده است؛ دوباره بررسی کنید.");
         var preview = BuildPreview(item);
         if (!preview.CanSubmitForReview) return (null, "اطلاعات لازم برای بررسی کامل نیست.");
-        var snapshot = new CampaignDraftSnapshot(item.Id, item.Revision, item.Name, item.Product, item.Audience, item.Goal, item.Channel, item.Budget, item.StartsOn, item.EndsOn, item.ProductId, item.Purpose, item.DeliveryChannel, item.MessageContent, item.ProductUpdatedAt, item.AudienceSegmentId);
+        var snapshot = new CampaignDraftSnapshot(item.Id, item.Revision, item.Name, item.Product, item.Audience, item.Goal, item.Channel, item.Budget, item.StartsOn, item.EndsOn, item.ProductId, item.Purpose, item.DeliveryChannel, item.MessageContent, item.ProductUpdatedAt, item.AudienceSegmentId, item.ProviderMode == "manual-sms");
         item.Status = CampaignStatus.Review; item.Revision++;
         repository.AddEvent(new CampaignEvent { CampaignId = item.Id, Revision = item.Revision, Action = "SubmittedForReview", ActorId = actorId, SnapshotJson = JsonSerializer.Serialize(snapshot) });
         await repository.Save(ct); return (item, null);
@@ -59,7 +59,7 @@ public sealed class CampaignCommands(ICampaignRepository repository)
         CampaignDraftSnapshot? snapshot;
         try { snapshot = submission?.SnapshotJson is { } json ? JsonSerializer.Deserialize<CampaignDraftSnapshot>(json) : null; }
         catch (JsonException) { snapshot = null; }
-        var current = new CampaignDraftSnapshot(item.Id, expectedRevision - 1, item.Name, item.Product, item.Audience, item.Goal, item.Channel, item.Budget, item.StartsOn, item.EndsOn, item.ProductId, item.Purpose, item.DeliveryChannel, item.MessageContent, item.ProductUpdatedAt, item.AudienceSegmentId);
+        var current = new CampaignDraftSnapshot(item.Id, expectedRevision - 1, item.Name, item.Product, item.Audience, item.Goal, item.Channel, item.Budget, item.StartsOn, item.EndsOn, item.ProductId, item.Purpose, item.DeliveryChannel, item.MessageContent, item.ProductUpdatedAt, item.AudienceSegmentId, item.ProviderMode == "manual-sms");
         if (snapshot is null || snapshot != current)
             return (null, "نسخه محتوای ارسالی برای بررسی موجود یا معتبر نیست؛ کمپین را دوباره به پیش‌نویس برگردانید.");
         item.Revision++;
@@ -84,7 +84,7 @@ public sealed class CampaignCommands(ICampaignRepository repository)
         if (item.StartsOn is null) missing.Add("تاریخ شروع");
         if (item.EndsOn is null) missing.Add("تاریخ پایان");
         return new CampaignPreview(item.Id, item.Revision, item.Status.ToString(), missing,
-            ["مجوز مخاطبان و منع تماس هنگام صف‌گذاری و ارسال دوباره بررسی می‌شود.", "ارسال واقعی تا زمان پیاده‌سازی کلید idempotency پایدار، رزرو رضایت و receipt امن غیرفعال است.", "پذیرش ارائه‌دهنده به‌تنهایی تحویل پیام را اثبات نمی‌کند."],
+            ["مجوز مخاطبان و منع تماس هنگام صف‌گذاری و ارسال دوباره بررسی می‌شود.", "اجرای آزمایشی پیام واقعی نمی‌فرستد. پیامک واقعی فقط در حالت مجاز و با تأیید جداگانهٔ هر گیرنده ممکن است.", "پذیرش ارائه‌دهنده به‌تنهایی تحویل پیام را اثبات نمی‌کند."],
             item.Status == CampaignStatus.Draft && missing.Count == 0);
     }
 }

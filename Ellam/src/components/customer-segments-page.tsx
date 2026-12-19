@@ -1,4 +1,6 @@
 "use client";
+import { audienceLabel } from "@/config/navigation";
+import {MemberChannels} from "./member-channels";
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -59,17 +61,94 @@ async function loadBusinessCategories(signal: AbortSignal): Promise<Reference[]>
   return rows.map(item => ({ ...item, ...pathFor(item) }));
 }
 
-function MultiPicker({ label, options, selected, onChange, disabled = false }: { label: string; options: string[]; selected: string[]; onChange: (value: string[]) => void; disabled?: boolean }) {
+function LocationPicker({ geography, provinces, cities, onChange }: {
+  geography: GeoOption[];
+  provinces: string[];
+  cities: string[];
+  onChange: (provinces: string[], cities: string[]) => void;
+}) {
   const [query, setQuery] = useState("");
-  const visible = useMemo(() => options.filter(x => x.includes(query.trim())).slice(0, query.trim() ? 100 : 40), [options, query]);
-  function toggle(value: string) { onChange(selected.includes(value) ? selected.filter(x => x !== value) : [...selected, value]); }
-  return <div className="form-field"><label>{label}</label><input disabled={disabled} value={query} onChange={e => setQuery(e.target.value)} placeholder={`جستجو در ${label}`} aria-label={`جستجو در ${label}`} />
-    <div style={{ maxHeight: 180, overflowY: "auto", border: "1px solid #dfe3ed", borderRadius: 8, padding: 8, marginTop: 6 }} aria-label={`گزینه‌های ${label}`}>
-      {visible.map(value => <label key={value} style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 2px", cursor: "pointer" }}><input type="checkbox" checked={selected.includes(value)} disabled={disabled} onChange={() => toggle(value)} />{value}</label>)}
-      {!visible.length && <small>گزینه‌ای پیدا نشد.</small>}
-      {options.length > visible.length && !query.trim() && <small>برای دیدن گزینه‌های بیشتر جستجو کنید.</small>}
-    </div>
-    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>{selected.map(value => <button key={value} type="button" className="button button-secondary" disabled={disabled} onClick={() => toggle(value)}>{value} ×</button>)}</div>
+  const [expanded, setExpanded] = useState(() => new Set(provinces));
+  const [collapsedMatches, setCollapsedMatches] = useState<string[]>([]);
+  const tree = useMemo(() => {
+    const groups = new Map(geography.filter(row => !row.city).map(row => [row.province, new Set<string>()]));
+    for (const { province, city } of geography) if (city) groups.get(province)?.add(city);
+    const sort = (a: string, b: string) => a.localeCompare(b, "fa");
+    return [...groups.keys()].sort(sort).map(province => ({
+      province, children: [...groups.get(province)!].sort(sort),
+    }));
+  }, [geography]);
+  const normalize = (text: string) => text.replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/[\s\u200c]/g, "");
+  const search = normalize(query);
+  const visible = tree.flatMap(({ province, children }) => {
+    if (normalize(province).includes(search)) return [{ province, children }];
+    const matches = children.filter(city => normalize(city).includes(search));
+    return matches.length ? [{ province, children: matches }] : [];
+  });
+  function toggleBranch(province: string, open: boolean) {
+    if (search) {
+      setCollapsedMatches(open ? [...collapsedMatches, province] : collapsedMatches.filter(p => p !== province));
+      return;
+    }
+    const next = new Set(expanded);
+    if (open) next.delete(province);
+    else next.add(province);
+    setExpanded(next);
+  }
+  function toggleProvince(province: string) {
+    if (!provinces.includes(province)) {
+      setExpanded(new Set([...expanded, province]));
+      onChange([...provinces, province], cities);
+      return;
+    }
+    const remaining = provinces.filter(p => p !== province);
+    const allowed = new Set(tree.filter(row => remaining.includes(row.province)).flatMap(row => row.children));
+    onChange(remaining, cities.filter(city => allowed.has(city)));
+  }
+  function toggleCity(province: string, city: string) {
+    const parents = provinces.includes(province) ? provinces : [...provinces, province];
+    setExpanded(new Set([...expanded, province]));
+    onChange(parents, provinces.includes(province) && cities.includes(city)
+      ? cities.filter(c => c !== city) : [...new Set([...cities, city])]);
+  }
+  return <div className="segment-category-picker-control">
+    <label className="form-field">جستجو در استان‌ها و شهرها
+      <input type="search" value={query} onChange={event => { setQuery(event.target.value); setCollapsedMatches([]); }} placeholder="نام استان یا شهر را جستجو کنید" />
+    </label>
+    <ul className="segment-category-tree segment-location-tree" aria-label="درخت استان‌ها و شهرها">
+      {visible.map(({ province, children }) => {
+        const open = search ? !collapsedMatches.includes(province) : expanded.has(province);
+        const selected = provinces.includes(province);
+        return <li key={province}>
+          <div className="segment-category-tree-row">
+            {children.length ? <button type="button" className="segment-category-expander" aria-expanded={open}
+              aria-label={`${open ? "بستن" : "بازکردن"} شهرهای ${province}`} onClick={() => toggleBranch(province, open)}>
+              {open ? <ChevronDown size={16}/> : <ChevronLeft size={16}/>}
+            </button> : <span className="segment-category-expander-spacer"/>}
+            <label className="segment-category-checkbox">
+              <input type="checkbox" aria-label={`استان ${province}`} checked={selected} onChange={() => toggleProvince(province)}/>
+              <strong>{province}</strong>
+            </label>
+          </div>
+          {open && children.length > 0 && <ul aria-label={`شهرهای ${province}`}>
+            {children.map(city => <li key={city}>
+              <div className="segment-category-tree-row">
+                <span className="segment-category-expander-spacer"/>
+                <label className="segment-category-checkbox">
+                  <input type="checkbox" aria-label={`شهر ${city}، استان ${province}`} checked={selected && cities.includes(city)} onChange={() => toggleCity(province, city)}/>
+                  <strong>{city}</strong>
+                </label>
+              </div>
+            </li>)}
+          </ul>}
+        </li>;
+      })}
+      {!visible.length && <li className="empty-state">استان یا شهری پیدا نشد.</li>}
+    </ul>
+    {provinces.length > 0 && <div className="segment-category-selected" aria-label="محدوده‌های انتخاب‌شده">
+      {provinces.map(p => <button key={p} type="button" onClick={() => toggleProvince(p)}>استان {p}<X size={14}/></button>)}
+      {cities.map(city => <button key={city} type="button" onClick={() => onChange(provinces, cities.filter(c => c !== city))}>شهر {city}<X size={14}/></button>)}
+    </div>}
   </div>;
 }
 
@@ -132,9 +211,6 @@ export function CustomerSegmentsPage() {
   const [matchesLoading, setMatchesLoading] = useState(false); const [matchesError, setMatchesError] = useState("");
   const [form, setForm] = useState<SegmentForm>(empty); const [editing, setEditing] = useState<Segment | "new" | null>(null); const [tab, setTab] = useState(0); const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [canArchive, setCanArchive] = useState(false);
-  const prefilledStudy = useRef(false);
-  const provinces = useMemo(() => [...new Set(geography.filter(x => !x.city).map(x => x.province))].sort((a, b) => a.localeCompare(b, "fa")), [geography]);
-  const cities = useMemo(() => [...new Set(geography.filter(x => x.city && form.provinces.includes(x.province)).map(x => x.city))].sort((a, b) => a.localeCompare(b, "fa")), [geography, form.provinces]);
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true); setError("");
     try { const params = new URLSearchParams({ page: String(page), pageSize: "20", search: search.trim() }); const response = await apiFetch(`/api/v1/customer-segments/?${params}`, { signal }); if (!response.ok) throw new Error(); const result: Page<Segment> = await response.json(); if (signal?.aborted) return; const last = Math.max(1, Math.ceil(result.total / 20)); if (page > last) { setPage(last); return; } setItems(result.items); setTotal(result.total); }
@@ -144,24 +220,8 @@ export function CustomerSegmentsPage() {
   useEffect(() => { const controller = new AbortController(); const timer = window.setTimeout(() => void load(controller.signal), 0); return () => { window.clearTimeout(timer); controller.abort(); }; }, [load]);
   useEffect(() => { const controller = new AbortController(); apiFetch("/api/v1/auth/me", { signal: controller.signal }).then(async response => { if (!response.ok) return; const user: { roles: string[] } = await response.json(); if (!controller.signal.aborted) setCanArchive(user.roles.includes("Owner") || user.roles.includes("Admin")); }).catch(() => {}); return () => controller.abort(); }, []);
   useEffect(() => { const controller = new AbortController(); Promise.all([apiFetch("/api/v1/products/", { signal: controller.signal }), loadBusinessCategories(controller.signal), apiFetch("/api/v1/customer-segments/options", { signal: controller.signal })]).then(async ([p, categoriesResult, g]) => { if (!p.ok || !g.ok) throw new Error(); const [productsResult, geographyResult]: [Product[], GeoOption[]] = await Promise.all([p.json(), g.json()]); if (!controller.signal.aborted) { setProducts(productsResult); setCategories(categoriesResult); setGeography(geographyResult); } }).catch(() => { if (!controller.signal.aborted) setError("دریافت محصول، دسته یا فهرست استان و شهر ممکن نشد."); }); return () => controller.abort(); }, []);
-  useEffect(() => {
-    if (prefilledStudy.current || typeof window === "undefined") return;
-    const studyId = new URLSearchParams(window.location.search).get("studyId");
-    if (!studyId) return;
-    prefilledStudy.current = true;
-    const controller = new AbortController();
-    apiFetch(`/api/v1/market-studies/${encodeURIComponent(studyId)}`, { signal: controller.signal }).then(async response => {
-      if (!response.ok) throw new Error("دریافت مطالعه برای ساخت گروه هدف ممکن نشد.");
-      const study: { title: string; productId?: string | null; question: string; findings: string; status: string } = await response.json();
-      if (study.status !== "Reviewed") throw new Error("برای ساخت بخش از مطالعه، ابتدا بازبینی مالک یا مدیر لازم است.");
-      if (controller.signal.aborted) return;
-      setForm({ ...empty, name: study.title, description: `پرسش تحقیق: ${study.question}\n\nیافته‌ها: ${study.findings}`, productId: study.productId ?? "", productName: "" });
-      setEditing("new"); setTab(0);
-    }).catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "مطالعه قابل استفاده نیست."); });
-    return () => controller.abort();
-  }, []);
   useEffect(() => { const node = membersDialog.current; if (selected && node && !node.open) node.showModal(); else if (!selected && node?.open) node.close(); return () => { if (node?.open) node.close(); }; }, [selected]);
-  useEffect(() => { if (!selected) return; const controller = new AbortController(); const params = new URLSearchParams({ page: String(matchPage), pageSize: "10" }); setMatchesLoading(true); setMatchesError(""); apiFetch(`/api/v1/customer-segments/${selected.id}/organizations?${params}`, { signal: controller.signal }).then(async response => { if (!response.ok) throw new Error(); const result: Page<Organization> = await response.json(); if (!controller.signal.aborted) { setMatches(result.items); setMatchTotal(result.total); } }).catch(() => { if (!controller.signal.aborted) setMatchesError("دریافت اعضای گروه انجام نشد؛ اتصال API را بررسی کنید."); }).finally(() => { if (!controller.signal.aborted) setMatchesLoading(false); }); return () => controller.abort(); }, [selected, matchPage]);
+  useEffect(() => { if (!selected) return; const controller = new AbortController(); const params = new URLSearchParams({ page: String(matchPage), pageSize: "10" }); apiFetch(`/api/v1/customer-segments/${selected.id}/organizations?${params}`, { signal: controller.signal }).then(async response => { if (!response.ok) throw new Error(); const result: Page<Organization> = await response.json(); if (!controller.signal.aborted) { setMatches(result.items); setMatchTotal(result.total); } }).catch(() => { if (!controller.signal.aborted) setMatchesError("دریافت اعضای گروه انجام نشد؛ اتصال API را بررسی کنید."); }).finally(() => { if (!controller.signal.aborted) setMatchesLoading(false); }); return () => controller.abort(); }, [selected, matchPage]);
   useEffect(() => { const node = dialog.current; if (editing && node && !node.open) node.showModal(); else if (!editing && node?.open) node.close(); return () => { if (node?.open) node.close(); }; }, [editing]);
   function navigateStep(event: React.MouseEvent<HTMLButtonElement>, next: number) {
     // Wizard navigation must never be interpreted as a form submission or a dialog action.
@@ -194,25 +254,24 @@ export function CustomerSegmentsPage() {
   const selectedProduct = products.find(p => p.id === form.productId);
   function updateForm<K extends keyof SegmentForm>(key: K, value: SegmentForm[K]) { setForm(current => ({ ...current, [key]: value })); }
 
-  return <main className="page-content"><div className="breadcrumbs"><Link href="/">پیشخوان</Link> / کشف مخاطب / گروه‌های هدف</div>
+  return <main className="page-content"><div className="breadcrumbs"><Link href="/">پیشخوان</Link> / {audienceLabel} / گروه‌های هدف</div>
     <div className="page-heading"><div><h1>گروه‌های هدف</h1><p>گروه‌های هدف را با محصول، چند دسته کسب‌وکار و محدوده جغرافیایی تعریف کنید؛ اعضا از بانک کسب‌وکارهای ثبت‌شده محاسبه می‌شوند.</p></div><button type="button" className="button button-primary" onClick={() => begin("new")}>گروه جدید</button></div>
     <div className="notice"><div><strong>تطبیق زنده با بانک کسب‌وکار</strong><p>ذخیرهٔ گروه، دادهٔ تازه‌ای از وب جمع‌آوری نمی‌کند و برای افراد مجوز تماس ایجاد نمی‌کند. برای جستجو از منابع تأییدشده و برنامهٔ خزش استفاده کنید.</p></div></div>
     {error && !editing && <p className="form-error" role="alert">{error}</p>}
-    <section className="panel table-panel"><div className="panel-header"><div><h2>فهرست گروه‌ها</h2><p>{total.toLocaleString("fa-IR")} مورد</p></div><input aria-label="جستجو در گروه‌ها" maxLength={150} value={search} placeholder="جستجوی گروه..." onChange={event => { setPage(1); setSearch(event.target.value); }}/></div><div className="table-wrap"><table><thead><tr><th>نام گروه</th><th>محدوده</th><th>دسته‌های کسب‌وکار</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody>{!loading && items.map(item => <tr key={item.id}><td>{item.name}</td><td>{[...(item.provinces ?? (item.province ? [item.province] : [])), ...(item.cities ?? (item.city ? [item.city] : []))].join("، ") || "همه مناطق"}</td><td>{(item.categoryIds ?? (item.categoryId ? [item.categoryId] : [])).map(id => categories.find(category => category.id === id)?.name).filter(Boolean).join("، ") || "همه دسته‌ها"}</td><td>{item.status === "Active" ? "فعال" : "بایگانی‌شده"}</td><td><div className="row-actions"><button type="button" className="button button-secondary knowledge-action" onClick={() => { setError(""); setMatches([]); setMatchTotal(0); setMatchPage(1); setSelected(item); }}>اعضا</button>{item.status === "Active" && <><button type="button" className="button button-secondary knowledge-action" onClick={() => begin(item)}>ویرایش</button>{canArchive && <button type="button" className="button button-secondary knowledge-action" disabled={busy} onClick={() => void archive(item)}>بایگانی</button>}</>}</div></td></tr>)}</tbody></table>{loading ? <div className="empty-state">در حال دریافت...</div> : !items.length && !error ? <div className="empty-state">گروه هدفی ثبت نشده است.</div> : null}</div>{!loading && <Pagination page={page} pageSize={20} total={total} onPageChange={setPage}/>}</section>
+    <section className="panel table-panel"><div className="panel-header"><div><h2>فهرست گروه‌ها</h2><p>{total.toLocaleString("fa-IR")} مورد</p></div><input aria-label="جستجو در گروه‌ها" maxLength={150} value={search} placeholder="جستجوی گروه..." onChange={event => { setPage(1); setSearch(event.target.value); }}/></div><div className="table-wrap segment-list"><table><thead><tr><th>نام گروه</th><th>محدوده</th><th>دسته‌های کسب‌وکار</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody>{!loading && items.map(item => <tr key={item.id}><td>{item.name}</td><td data-label="محدوده">{[...(item.provinces ?? (item.province ? [item.province] : [])), ...(item.cities ?? (item.city ? [item.city] : []))].join("، ") || "همه مناطق"}</td><td data-label="دسته‌های کسب‌وکار">{(item.categoryIds ?? (item.categoryId ? [item.categoryId] : [])).map(id => categories.find(category => category.id === id)?.name).filter(Boolean).join("، ") || "همه دسته‌ها"}</td><td>{item.status === "Active" ? "فعال" : "بایگانی‌شده"}</td><td><div className="row-actions"><button type="button" className="button button-secondary knowledge-action" onClick={() => { setError(""); setMatches([]); setMatchTotal(0); setMatchesLoading(true); setMatchesError(""); setMatchPage(1); setSelected(item); }}>اعضا</button>{item.status === "Active" && <><button type="button" className="button button-secondary knowledge-action" onClick={() => begin(item)}>ویرایش</button>{canArchive && <button type="button" className="button button-secondary knowledge-action" disabled={busy} onClick={() => void archive(item)}>بایگانی</button>}</>}</div></td></tr>)}</tbody></table>{loading ? <div className="empty-state">در حال دریافت...</div> : !items.length && !error ? <div className="empty-state">گروه هدفی ثبت نشده است.</div> : null}</div>{!loading && <Pagination page={page} pageSize={20} total={total} onPageChange={setPage}/>}</section>
     <dialog ref={membersDialog} className="record-dialog segment-members-dialog" style={{ width: "min(1100px, calc(100% - 32px))" }} aria-labelledby="segment-members-title" onCancel={event => { event.preventDefault(); setSelected(null); }}>
-      {selected && <><div className="dialog-header"><div><h2 id="segment-members-title">اعضای گروه: {selected.name}</h2><p>{matchesLoading && matchPage === 1 ? "در حال محاسبه و دریافت اعضا..." : `${matchTotal.toLocaleString("fa-IR")} کسب‌وکار منطبق با معیارهای این گروه`}</p></div><button type="button" className="icon-button" onClick={() => setSelected(null)} aria-label="بستن فهرست اعضا"><X size={20}/></button></div><div className="table-wrap" style={{ margin: 20, maxHeight: "55vh", overflow: "auto" }}><table><thead><tr><th>کسب‌وکار</th><th>دسته</th><th>شهر</th><th>تلفن</th><th>منبع</th></tr></thead><tbody>{matches.map(item => <tr key={item.id}><td>{item.name}</td><td>{item.category || "—"}</td><td>{[item.province, item.city].filter(Boolean).join("، ") || "—"}</td><td dir="ltr">{item.businessPhone || "—"}</td><td><a href={item.sourceUrl} target="_blank" rel="noreferrer">مشاهده منبع</a></td></tr>)}</tbody></table>{matchesLoading && <div className="empty-state">در حال دریافت...</div>}{matchesError && <div className="empty-state" role="alert">{matchesError}</div>}{!matchesLoading && !matchesError && !matches.length && <div className="empty-state">عضوی با این معیارها پیدا نشد.</div>}</div><div className="dialog-actions"><span style={{ marginInlineEnd: "auto", color: "#8992a4", fontSize: 12 }}>{matchTotal.toLocaleString("fa-IR")} عضو · صفحه {matchPage.toLocaleString("fa-IR")}</span><Pagination page={matchPage} pageSize={10} total={matchTotal} onPageChange={setMatchPage}/></div></>}
+      {selected && <><div className="dialog-header"><div><h2 id="segment-members-title">اعضای گروه: {selected.name}</h2><p>{matchesLoading && matchPage === 1 ? "در حال محاسبه و دریافت اعضا..." : `${matchTotal.toLocaleString("fa-IR")} کسب‌وکار منطبق با معیارهای این گروه`}</p></div><button type="button" className="icon-button" onClick={() => setSelected(null)} aria-label="بستن فهرست اعضا"><X size={20}/></button></div><div className="table-wrap" style={{ margin: 20, maxHeight: "55vh", overflow: "auto" }}><table><thead><tr><th>کسب‌وکار</th><th>دسته</th><th>شهر</th><th>تلفن</th><th>منبع</th><th>کانال‌های مخاطبان</th></tr></thead><tbody>{matches.map(item => <tr key={item.id}><td>{item.name}</td><td>{item.category || "—"}</td><td>{[item.province, item.city].filter(Boolean).join("، ") || "—"}</td><td dir="ltr">{item.businessPhone || "—"}</td><td><a href={item.sourceUrl} target="_blank" rel="noreferrer">مشاهده منبع</a></td><td><MemberChannels id={item.id}/></td></tr>)}</tbody></table>{matchesLoading && <div className="empty-state">در حال دریافت...</div>}{matchesError && <div className="empty-state" role="alert">{matchesError}</div>}{!matchesLoading && !matchesError && !matches.length && <div className="empty-state">عضوی با این معیارها پیدا نشد.</div>}</div><div className="dialog-actions"><span style={{ marginInlineEnd: "auto", color: "#8992a4", fontSize: 12 }}>{matchTotal.toLocaleString("fa-IR")} عضو · صفحه {matchPage.toLocaleString("fa-IR")}</span><Pagination page={matchPage} pageSize={10} total={matchTotal} onPageChange={next=>{setMatchesLoading(true); setMatchesError(""); setMatches([]); setMatchPage(next);}}/></div></>}
     </dialog>
     <dialog ref={dialog} className="record-dialog" aria-labelledby="segment-dialog-title" onCancel={event => { event.preventDefault(); if (!busy) setEditing(null); }}>
       {editing && <form onSubmit={event => void save(event)}><div className="dialog-header"><div><h2 id="segment-dialog-title">{editing === "new" ? "ساخت گروه هدف" : "ویرایش گروه هدف"}</h2><p>معیارهای گروه هدف را تعریف کنید؛ ذخیرهٔ این فرم پیام ارسال نمی‌کند و خزش را اجرا نمی‌کند.</p></div><button type="button" className="icon-button" disabled={busy} onClick={() => setEditing(null)} aria-label="بستن"><X size={20}/></button></div>
         <div className="segment-stepper" role="tablist" aria-label="مراحل ساخت گروه هدف" dir="rtl">{tabs.map((label, index) => <Fragment key={label}><button type="button" role="tab" aria-selected={tab === index} aria-current={tab === index ? "step" : undefined} className={`segment-step${index < tab ? " is-complete" : index === tab ? " is-active" : ""}`} onClick={event => navigateStep(event, index)}><span className="segment-step-marker">{index < tab ? <Check size={17} strokeWidth={3}/> : index + 1}</span><span className="segment-step-label">{label}</span></button>{index < tabs.length - 1 && <span aria-hidden="true" className={`segment-step-connector${index < tab ? " is-complete" : ""}`}/>}</Fragment>)}</div>
         <fieldset className="record-fieldset" disabled={busy}>
           {tab === 0 && <div className="dialog-fields"><label className="form-field">نام گروه<input required maxLength={150} value={form.name} onChange={event => updateForm("name", event.target.value)}/></label><label className="form-field">توضیحات<textarea maxLength={1000} value={form.description} onChange={event => updateForm("description", event.target.value)}/></label><label className="form-field">محصول مرتبط (اختیاری)<input list="segment-product-options" value={form.productName || selectedProduct?.name || ""} onChange={event => { const name = event.target.value; const match = products.find(product => product.name === name); setForm(current => ({ ...current, productName: name, productId: match?.id ?? "" })); }} placeholder="نام محصول تعریف‌شده را جستجو کنید" autoComplete="off"/><datalist id="segment-product-options">{products.map(product => <option key={product.id} value={product.name}>{product.status === "Active" ? "منتشرشده" : product.status}</option>)}</datalist><small>{selectedProduct ? `انتخاب‌شده: ${selectedProduct.name} · ${selectedProduct.status === "Active" ? "منتشرشده" : "در حال بررسی یا پیش‌نویس"}` : "نام را از پیشنهادها انتخاب کنید؛ متن دلخواه ذخیره نمی‌شود."}</small></label><label className="form-field">نوع شخصیت کسب‌وکار<select value={form.partyType} onChange={event => updateForm("partyType", event.target.value)}><option value="">همه انواع</option><option value="Natural">حقیقی</option><option value="Legal">حقوقی</option></select><small>یعنی حقیقی یا حقوقی بودن کسب‌وکار؛ نوع آگهی یا کانال انتشار نیست.</small></label></div>}
-          {tab === 1 && <div className="segment-category-picker"><p>این درخت از همان دسته‌بندی‌های بخش داده‌ها و مخاطبان استفاده می‌کند. می‌توانید چند دسته را انتخاب کنید. تیک هر مورد فقط همان دسته را می‌گیرد و زیر‌دسته‌ها باید جداگانه انتخاب شوند. اگر هیچ دسته‌ای را انتخاب نکنید، همهٔ دسته‌ها بررسی می‌شوند.</p><CategoryMultiPicker categories={categories} selectedIds={form.categoryIds} onChange={ids => updateForm("categoryIds", ids)}/></div>}
+          {tab === 1 && <div className="segment-category-picker"><p>این درخت از همان دسته‌بندی‌های بخش {audienceLabel} استفاده می‌کند. می‌توانید چند دسته را انتخاب کنید. تیک هر مورد فقط همان دسته را می‌گیرد و زیر‌دسته‌ها باید جداگانه انتخاب شوند. اگر هیچ دسته‌ای را انتخاب نکنید، همهٔ دسته‌ها بررسی می‌شوند.</p><CategoryMultiPicker categories={categories} selectedIds={form.categoryIds} onChange={ids => updateForm("categoryIds", ids)}/></div>}
           {tab === 2 && <div className="segment-location-picker">
-            <div className="segment-location-toolbar"><div><strong>پوشش سراسر ایران</strong><p>برای هدف‌گیری همهٔ استان‌ها و شهرها، هیچ محدوده‌ای انتخاب نکنید.</p></div><button type="button" className="button button-secondary" onClick={() => setForm(current => ({ ...current, provinces: [], cities: [] }))}>سراسر ایران</button></div>
-            <div className={`segment-location-status${form.provinces.length || form.cities.length ? " is-filtered" : ""}`} aria-live="polite">{form.provinces.length || form.cities.length ? `محدودهٔ انتخاب‌شده: ${form.provinces.length.toLocaleString("fa-IR")} استان و ${form.cities.length.toLocaleString("fa-IR")} شهر` : "محدوده محدود نشده؛ همهٔ استان‌ها و شهرها شامل می‌شوند."}</div>
-            <MultiPicker label="استان‌ها" options={provinces} selected={form.provinces} onChange={value => { const allowed = geography.filter(x => x.city && value.includes(x.province)).map(x => x.city); setForm(current => ({ ...current, provinces: value, cities: current.cities.filter(city => allowed.includes(city)) })); }}/>
-            {form.provinces.length > 0 ? <MultiPicker label="شهرهای استان‌های انتخاب‌شده" options={cities} selected={form.cities} onChange={value => updateForm("cities", value)}/> : <div className="segment-location-city-hint">برای محدودکردن به شهرهای مشخص، ابتدا یک یا چند استان را انتخاب کنید. اگر همهٔ ایران مدنظر است، استان و شهر را خالی بگذارید.</div>}
+            <div className="segment-location-toolbar"><div><strong>محدودهٔ جغرافیایی</strong><p>برای دیدن شهرها، فلش کنار استان را بزنید. با انتخاب شهر، نتایج فقط به شهرهای انتخاب‌شده محدود می‌شود.</p></div><button type="button" className="button button-secondary" onClick={() => setForm(current => ({ ...current, provinces: [], cities: [] }))}>سراسر ایران</button></div>
+            <div className={`segment-location-status${form.provinces.length || form.cities.length ? " is-filtered" : ""}`} aria-live="polite">{form.provinces.length || form.cities.length ? `محدودهٔ انتخاب‌شده: ${form.provinces.length.toLocaleString("fa-IR")} استان و ${form.cities.length.toLocaleString("fa-IR")} شهر` : "همهٔ استان‌ها و شهرها انتخاب شده‌اند."}</div>
+            <LocationPicker geography={geography} provinces={form.provinces} cities={form.cities} onChange={(provinces, cities) => setForm(current => ({ ...current, provinces, cities }))}/>
             {!geography.some(x => x.city) && <small>مدیر می‌تواند فهرست شهرها را در تنظیمات فضای کاری تکمیل کند.</small>}
           </div>}
         </fieldset>

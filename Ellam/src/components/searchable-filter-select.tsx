@@ -5,7 +5,7 @@ import { ChevronDown, X } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 
 type Item = { id: string; name: string; parentName?: string | null; baseUrl?: string };
-type Props = { kind: "source" | "category" | "source-category"; sourceId?: string; value: string; label: string; onChange: (id: string, label: string) => void };
+type Props = { kind: "segment" | "source" | "category" | "source-category"; sourceId?: string; value: string; label: string; onChange: (id: string, label: string) => void };
 
 export function SearchableFilterSelect({ kind, sourceId, value, label, onChange }: Props) {
   const [open, setOpen] = useState(false);
@@ -18,7 +18,7 @@ export function SearchableFilterSelect({ kind, sourceId, value, label, onChange 
   const root = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const listId = useId();
-  const title = kind === "source" ? "منبع" : "دسته‌بندی";
+  const title = kind === "segment" ? "گروه هدف" : kind === "source" ? "منبع" : "دسته‌بندی";
 
   useEffect(() => {
     if (!open || (kind === "source-category" && !sourceId)) return;
@@ -34,7 +34,7 @@ export function SearchableFilterSelect({ kind, sourceId, value, label, onChange 
       setLoading(true); setError(""); setItems([]);
       try {
         const params = new URLSearchParams({ page: String(page), pageSize: "10", search: query.trim() });
-        const endpoint = kind === "category" ? "/api/v1/business-categories" : kind === "source-category" ? "/api/v1/source-advertisements/categories" : "/api/v1/lists/sources";
+        const endpoint = kind === "segment" ? "/api/v1/customer-segments" : kind === "category" ? "/api/v1/business-categories" : kind === "source-category" ? "/api/v1/source-advertisements/categories" : "/api/v1/lists/sources";
         if (kind === "source-category" && sourceId) params.set("sourceId", sourceId);
         const response = await apiFetch(`${endpoint}?${params}`, { signal: controller.signal });
         if (!response.ok) throw new Error();
@@ -50,7 +50,7 @@ export function SearchableFilterSelect({ kind, sourceId, value, label, onChange 
   function choose(item: Item) { onChange(item.id, item.name); setOpen(false); input.current?.focus(); }
   return <div ref={root} className="relative">
     <div className="relative">
-      <input ref={input} role="combobox" disabled={kind === "source-category" && !sourceId} aria-label={`جستجو و انتخاب ${title}`} aria-expanded={open} aria-controls={listId} aria-autocomplete="list" autoComplete="off" value={open ? query : label} placeholder={kind === "source-category" && !sourceId ? "ابتدا منبع را انتخاب کنید" : `همه ${kind === "source" ? "منابع" : "دسته‌ها"}`} onFocus={() => { if (!open) show(); }} onClick={() => { if (!open) show(); }} onChange={event => { setOpen(true); setPage(1); setItems([]); setQuery(event.target.value); }} onKeyDown={event => { if (event.key === "Escape") { setOpen(false); input.current?.blur(); } else if (event.key === "ArrowDown") { event.preventDefault(); if (!open) show(); else root.current?.querySelector<HTMLButtonElement>('[role="option"]')?.focus(); } }} style={{ paddingLeft: 80 }}/>
+      <input ref={input} role="combobox" disabled={kind === "source-category" && !sourceId} aria-label={`جستجو و انتخاب ${title}`} aria-expanded={open} aria-controls={listId} aria-autocomplete="list" autoComplete="off" value={open ? query : label} placeholder={kind === "segment" ? "انتخاب گروه هدف" : kind === "source-category" && !sourceId ? "ابتدا منبع را انتخاب کنید" : `همه ${kind === "source" ? "منابع" : "دسته‌ها"}`} onFocus={() => { if (!open) show(); }} onClick={() => { if (!open) show(); }} onChange={event => { setOpen(true); setPage(1); setItems([]); setQuery(event.target.value); }} onKeyDown={event => { if (event.key === "Escape") { setOpen(false); input.current?.blur(); } else if (event.key === "ArrowDown") { event.preventDefault(); if (!open) show(); else root.current?.querySelector<HTMLButtonElement>('[role="option"]')?.focus(); } }} style={{ paddingLeft: 80 }}/>
       <div className="absolute left-2 top-1/2 flex -translate-y-1/2 items-center gap-1">
         {value && <button type="button" title={`پاک کردن ${title}`} aria-label={`پاک کردن ${title}`} className="rounded p-1 text-slate-500 hover:bg-slate-100" onClick={() => { onChange("", ""); setQuery(""); setPage(1); setOpen(false); }}><X size={15}/></button>}
         <button type="button" disabled={kind === "source-category" && !sourceId} title={`نمایش ${title}`} aria-label={`نمایش ${title}`} aria-expanded={open} className="rounded p-1 text-slate-500 hover:bg-slate-100" onMouseDown={event => event.preventDefault()} onClick={() => { if (open) setOpen(false); else { show(); input.current?.focus(); } }}><ChevronDown size={16}/></button>

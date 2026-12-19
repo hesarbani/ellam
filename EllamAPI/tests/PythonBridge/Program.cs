@@ -8,7 +8,27 @@ Directory.CreateDirectory(module);
 try
 {
     await File.WriteAllTextAsync(script, "import json,sys\np=json.load(sys.stdin)\nprint(json.dumps({'source_url':p['source_url'],'title':'فروشگاه نمونه','phones':['02112345678'],'category':None,'contact_permission':'unknown','storage_permission':'requires_policy_check'},ensure_ascii=False))\n");
+    var successScript = await File.ReadAllTextAsync(script);
     var bridge = new PythonDiscoveryPreview(args[0], directory);
+    await File.WriteAllTextAsync(script, "import json,sys\njson.load(sys.stdin)\njson.dump({'error':'Source did not return a usable page (429)','retry_seconds':713},sys.stderr)\nsys.exit(1)\n");
+    int? cooldown = null;
+    var limitedBridge = new PythonDiscoveryPreview(args[0], directory, (host, seconds, ct) =>
+    {
+        if (host != "example.com") throw new Exception("Invalid host");
+        cooldown = seconds;
+        return Task.CompletedTask;
+    });
+    foreach (var sitemap in new[] { false, true })
+    {
+        try
+        {
+            if (sitemap) await limitedBridge.FetchSitemapBatch("https://example.com/a", "example.com", 0, null, 2, 1024, CancellationToken.None);
+            else await limitedBridge.Fetch("https://example.com/a", "example.com", CancellationToken.None);
+            throw new Exception("Expected throttling");
+        }
+        catch (Application.DiscoveryPreviewException ex) when (ex.HttpStatus == 429 && cooldown == 713) { }
+    }
+    await File.WriteAllTextAsync(script, successScript);
     var result = await bridge.Fetch("https://example.com/ad", "example.com", CancellationToken.None);
     if (result.SourceUrl != "https://example.com/ad" || result.Title != "فروشگاه نمونه" || result.Phones.Length != 1 || result.ContactPermission != "unknown") throw new InvalidOperationException("Python bridge response did not match the contract.");
     await File.WriteAllTextAsync(script, "import json,sys\np=json.load(sys.stdin)\nr={'source_url':p['source_url'],'title':'test','phones':[],'contact_permission':'unknown','storage_permission':'requires_policy_check'}\nif p.get('include_ai_content') is True: r['ai_content']='آدرس آزمایشی'\nprint(json.dumps(r,ensure_ascii=False))\n");

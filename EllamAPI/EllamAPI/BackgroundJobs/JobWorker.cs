@@ -18,7 +18,7 @@ public interface IJobHandler
 public sealed record JobHandlerRegistration(string Kind, Type HandlerType, bool ExpiredLeaseIsSafeToRetry, int MaxAttempts = 5, int LeaseSeconds = 60, int Concurrency = 1);
 
 // There are deliberately no default handlers. Register only reviewed, explicit kinds.
-public sealed class JobWorker(IServiceScopeFactory scopes, IEnumerable<JobHandlerRegistration> registrations, ILogger<JobWorker> logger) : BackgroundService
+public sealed class JobWorker(IServiceScopeFactory scopes, IEnumerable<JobHandlerRegistration> registrations, ILogger<JobWorker> logger, InfrastructureMonitor? monitor = null) : BackgroundService
 {
     private readonly JobHandlerRegistration[] handlers = Validate(registrations);
     private static JobHandlerRegistration[] Validate(IEnumerable<JobHandlerRegistration> registrations)
@@ -49,6 +49,7 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IEnumerable<JobHandle
                 // NeedsReview when no handler ever had a chance to execute.
                 var handler = (IJobHandler)scope.ServiceProvider.GetRequiredService(registration.HandlerType);
                 var lease = await queue.ClaimAsync(registration.Kind, TimeSpan.FromSeconds(registration.LeaseSeconds), registration.ExpiredLeaseIsSafeToRetry, registration.MaxAttempts, stoppingToken);
+                monitor?.Pulse(registration.Kind);
                 if (lease is not null)
                 {
                     found = true;
@@ -152,6 +153,7 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IEnumerable<JobHandle
                     await processing.CancelAsync();
                     return false;
                 }
+                monitor?.Pulse(registration.Kind);
             }
         }
         catch (OperationCanceledException) when (processing.IsCancellationRequested) { return true; }

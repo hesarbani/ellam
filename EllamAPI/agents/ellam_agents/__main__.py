@@ -48,6 +48,12 @@ def main() -> int:
         else:
             html = _text(payload, "html")
         result = extract_observation(html, source_url)
+        if mode == "fetch" and payload.get("save_public_snapshot") is True and not payload.get("bearer_token"):
+            import gzip
+            import base64
+            raw_html = html.encode("utf-8")
+            if len(raw_html) <= 900_000:
+                result["public_snapshot"] = base64.b64encode(gzip.compress(raw_html, compresslevel=2)).decode("ascii")
         if mode == "fetch":
             result["http_status"] = http_status
             result["content_type"] = content_type
@@ -58,7 +64,11 @@ def main() -> int:
             scripts = _Scripts()
             scripts.feed(html)
             result["profile_json_documents"] = scripts.scripts[:20]
-        result["category_paths"] = discover_category_paths(html, source_url) or result.get("category_paths", [])
+        paths = discover_category_paths(html, source_url)
+        result["category_paths"] = paths or result.get("category_paths", [])
+        if paths:
+            names = dict.fromkeys(item['name'] for path in paths for item in path)
+            result['category_evidence'].extend({'name': name, 'kind': 'breadcrumb'} for name in names)
         # Deliberately opt-in: outputting content is not permission to send it
         # to an external AI provider; that policy belongs to the caller.
         if payload.get("include_ai_content") is True:
@@ -66,7 +76,7 @@ def main() -> int:
         if payload.get("include_structure_sample") is True:
             result["structure_sample"] = prepare_structure_sample(html)
             result["jsonld_structure_sample"] = prepare_jsonld_structure_sample(html)
-        if mode == "fetch":
+        if mode == "fetch" or payload.get("offline_links") is True:
             result["links"] = discover_links(
                 html, source_url, limit=None if payload.get("include_all_links") is True else 50)
             result["category_listing_links"] = discover_category_listing_links(html, source_url)
@@ -79,10 +89,17 @@ def main() -> int:
         sys.stdout.write(output + "\n")
         return 0
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        json.dump({"error": str(exc)}, sys.stderr, ensure_ascii=False)
+        error = {"error": str(exc)}
+        if getattr(exc, "retry_seconds", None):
+            error["retry_seconds"] = exc.retry_seconds
+        json.dump(error, sys.stderr, ensure_ascii=False)
         sys.stderr.write("\n")
         return 1
 
 
 if __name__ == "__main__":
+    # JSON exchanged over pipes must round-trip Persian even on Windows hosts
+    # whose active ANSI code page cannot represent it.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     raise SystemExit(main())

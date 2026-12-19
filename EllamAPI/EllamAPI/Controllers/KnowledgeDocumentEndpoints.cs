@@ -27,18 +27,18 @@ public static class KnowledgeDocumentEndpoints
             if (current is < 1 or > 1000000 || size is < 1 or > 100) return Results.BadRequest();
             if (!await db.Products.AsNoTracking().AnyAsync(x => x.Id == productId, ct)) return Results.NotFound();
             var privileged = CanReadFiles(user);
-            var query = db.Set<KnowledgeDocument>().AsNoTracking().Where(x => x.ProductId == productId && (privileged || x.SourceFileId == null));
+            var query = db.Set<KnowledgeDocument>().AsNoTracking().Where(x => x.ProductId == productId && (privileged || (x.SourceFileId == null && x.Status == "Approved")));
             var total = await query.CountAsync(ct);
             var items = await query.OrderByDescending(x => x.UpdatedAt).ThenBy(x => x.Id).Skip((current - 1) * size).Take(size).Select(x => new { x.Id, x.Title, x.Status, x.Revision, x.UpdatedAt }).ToListAsync(ct);
             return Results.Ok(new { items, total, page = current, pageSize = size });
         });
-        group.MapGet("/{id:guid}", async (Guid productId, Guid id, ClaimsPrincipal user, EllamDbContext db, CancellationToken ct) => { var privileged = CanReadFiles(user); return await db.Set<KnowledgeDocument>().AsNoTracking().SingleOrDefaultAsync(x => x.ProductId == productId && x.Id == id && (privileged || x.SourceFileId == null), ct) is { } document ? Results.Ok(document) : Results.NotFound(); });
+        group.MapGet("/{id:guid}", async (Guid productId, Guid id, ClaimsPrincipal user, EllamDbContext db, CancellationToken ct) => { var privileged = CanReadFiles(user); return await db.Set<KnowledgeDocument>().AsNoTracking().SingleOrDefaultAsync(x => x.ProductId == productId && x.Id == id && (privileged || (x.SourceFileId == null && x.Status == "Approved")), ct) is { } document ? Results.Ok(document) : Results.NotFound(); });
         group.MapGet("/{id:guid}/versions", async (Guid productId, Guid id, int? page, int? pageSize, ClaimsPrincipal user, EllamDbContext db, CancellationToken ct) => {
             var current = page ?? 1; var size = pageSize ?? 20;
             if (current is < 1 or > 1000000 || size is < 1 or > 100) return Results.BadRequest();
             var privileged = CanReadFiles(user);
-            if (!await db.Set<KnowledgeDocument>().AsNoTracking().AnyAsync(x => x.ProductId == productId && x.Id == id && (privileged || x.SourceFileId == null), ct)) return Results.NotFound();
-            var query = db.Set<KnowledgeDocumentVersion>().AsNoTracking().Where(x => x.DocumentId == id);
+            if (!await db.Set<KnowledgeDocument>().AsNoTracking().AnyAsync(x => x.ProductId == productId && x.Id == id && (privileged || (x.SourceFileId == null && x.Status == "Approved")), ct)) return Results.NotFound();
+            var query = db.Set<KnowledgeDocumentVersion>().AsNoTracking().Where(x => x.DocumentId == id && (privileged || (x.SourceFileId == null && x.Status == "Approved")));
             var total = await query.CountAsync(ct);
             var items = await query.OrderByDescending(x => x.Revision).Skip((current - 1) * size).Take(size).ToListAsync(ct);
             return Results.Ok(new { items, total, page = current, pageSize = size });

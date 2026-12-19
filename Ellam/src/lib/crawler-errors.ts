@@ -1,4 +1,11 @@
 const descriptions: Record<string, string> = {
+  FETCH_UNAVAILABLE: "عامل دریافت صفحه در دسترس نیست. اجرای عامل پایتون و دسترسی حساب سرویس را بررسی کنید.",
+  SOURCE_FETCH_REDIRECT: "صفحه به نشانی دیگری هدایت شد. نشانی مستقیم در محدودهٔ منبع را ثبت کنید.",
+  PAGE_COVERAGE_INCOMPLETE: "بخشی از صفحات دریافت نشدند. شمار خطاها و فهرست صفحات را بررسی کنید.",
+  SITEMAP_COVERAGE_INCOMPLETE: "برخی نقشه‌های سایت پردازش نشدند. نشانی و قالب نقشه را بررسی کنید.",
+  LISTING_BROWSER_FAILED: "مرورگر فهرست را باز نکرد. نشست و دسترسی مرورگر را بررسی کنید.",
+  LISTING_TIMEOUT: "زمان دریافت فهرست پایان یافت. دسترسی منبع را بررسی کنید.",
+  CRAWL_ERROR: "خطای ناشناخته در خزش. اجرای متناظر را در مرکز نظارت بررسی کنید.",
   SOURCE_FETCH_TIMEOUT: "زمان دریافت صفحه پایان یافت؛ صف برای خطای موقت دوباره تلاش می‌کند.",
   SOURCE_FETCH_DNS: "نام دامنه پیدا نشد؛ DNS و اتصال سرور را بررسی کنید.",
   SOURCE_FETCH_NETWORK: "ارتباط امن با سایت برقرار نشد؛ وضعیت شبکه و گواهی را بررسی کنید.",
@@ -37,7 +44,9 @@ const descriptions: Record<string, string> = {
 
 export function crawlerErrorDescription(code: string | null | undefined): string | null {
   if (!code) return null;
-  if (descriptions[code]) return descriptions[code];
+  if (Object.hasOwn(descriptions, code)) return descriptions[code];
+  if (/^(?:SOURCE_)?HTTP_30[12378]$/.test(code)) return descriptions.SOURCE_FETCH_REDIRECT;
+  if (/^(?:SOURCE_|SITEMAP_)?HTTP_[1-5]\d{2}$/.test(code)) return `سایت وضعیت ${code.slice(-3)} را برگرداند. دسترسی و نشانی را بررسی کنید.`;
   if (/^STRUCTURE_AI_HTTP_\d{3}$/.test(code)) return "سرویس هوش مصنوعی با خطای HTTP پاسخ داد؛ وضعیت ارائه‌دهنده و تنظیمات اتصال را بررسی کنید.";
   return null;
 }

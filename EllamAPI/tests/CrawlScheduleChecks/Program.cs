@@ -12,8 +12,9 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.Options;
 
+var sqlServer = args.Contains("--localdb") ? @"(localdb)\MSSQLLocalDB" : "localhost";
 var name = "EllamScheduleTest_" + Guid.NewGuid().ToString("N");
-var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server=localhost;Database={name};Trusted_Connection=True;TrustServerCertificate=True").Options;
+var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server={sqlServer};Database={name};Trusted_Connection=True;TrustServerCertificate=True").Options;
 try
 {
     await using var db = new EllamDbContext(options);
@@ -33,8 +34,9 @@ try
     var builder = WebApplication.CreateBuilder();
     builder.Logging.ClearProviders();
     builder.WebHost.UseUrls("http://127.0.0.1:0");
-    builder.Services.AddDbContext<EllamDbContext>(o => o.UseSqlServer($"Server=localhost;Database={name};Trusted_Connection=True;TrustServerCertificate=True"));
+    builder.Services.AddDbContext<EllamDbContext>(o => o.UseSqlServer($"Server={sqlServer};Database={name};Trusted_Connection=True;TrustServerCertificate=True"));
     builder.Services.AddAuthentication("test").AddScheme<AuthenticationSchemeOptions, TestAuth>("test", _ => { });
+    builder.Services.AddSingleton(_ => new EllamAPI.BackgroundJobs.DivarContinuousSession(builder.Configuration, builder.Environment));
     builder.Services.AddAuthorization();
     await using var app = builder.Build();
     app.UseAuthentication(); app.UseAuthorization(); app.MapCrawlScheduleEndpoints();
@@ -58,7 +60,7 @@ try
 
 finally
 {
-    await using var master = new SqlConnection("Server=localhost;Database=master;Trusted_Connection=True;TrustServerCertificate=True");
+    await using var master = new SqlConnection($"Server={sqlServer};Database=master;Trusted_Connection=True;TrustServerCertificate=True");
     await master.OpenAsync();
     await using var command = master.CreateCommand();
     command.CommandText = $"IF DB_ID('{name}') IS NOT NULL BEGIN ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{name}]; END";

@@ -1,4 +1,5 @@
 "use client";
+import { audienceLabel } from "@/config/navigation";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
@@ -44,7 +45,7 @@ export function ContactQualityPage() {
   }, [page, query]);
 
   return <main className="page-content">
-    <div className="breadcrumbs"><Link href="/">پیشخوان</Link> / بانک اطلاعاتی / کیفیت اطلاعات</div>
+    <div className="breadcrumbs"><Link href="/">پیشخوان</Link> / {audienceLabel} / کیفیت اطلاعات</div>
     <div className="page-heading"><div><h1>بررسی اطلاعات مخاطبان</h1><p>مخاطبانی که شماره تماس آن‌ها ثبت نشده است.</p></div></div>
     <div className="notice"><p>نداشتن سمت به‌تنهایی خطا نیست. منع تماس در این فهرست فقط خواندنی است و نبود آن به معنی رضایت تماس نیست. موارد دارای شماره مشترک جداگانه برای بازبینی انسانی نمایش داده می‌شوند.</p></div>
     {error && <div className="notice" role="alert">{error}</div>}

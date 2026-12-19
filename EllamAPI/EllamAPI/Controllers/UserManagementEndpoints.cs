@@ -21,7 +21,7 @@ public static class UserManagementEndpoints
 
     public static void MapUserManagementEndpoints(this WebApplication app)
     {
-        app.MapGet("/api/v1/users/paged", async (int? page, int? pageSize, string? search, UserManager<IdentityUser> users, CancellationToken ct) =>
+        app.MapGet("/api/v1/users/paged", async (int? page, int? pageSize, string? search, UserManager<IdentityUser> users, EllamDbContext db, CancellationToken ct) =>
         {
             var current = page ?? 1;
             var size = pageSize ?? 20;
@@ -31,10 +31,34 @@ public static class UserManagementEndpoints
             var query = users.Users.AsNoTracking().Where(u => u.NormalizedUserName != null && u.NormalizedUserName.Contains(term));
             var total = await query.CountAsync(ct);
             var items = await query.OrderBy(u => u.NormalizedUserName).ThenBy(u => u.Id).Skip((current - 1) * size).Take(size).ToListAsync(ct);
+            var ids = items.Select(u=>u.Id).ToArray();
+            var active = await db.AuthSessions.AsNoTracking().Where(x=>ids.Contains(x.UserId) && x.RevokedAt==null && x.ExpiresAt>DateTimeOffset.UtcNow)
+                .GroupBy(x=>x.UserId).Select(g=>new { Id=g.Key, Count=g.Count() }).ToDictionaryAsync(x=>x.Id,x=>x.Count,ct);
             var result = new List<object>();
-            foreach (var user in items) result.Add(new { user.Id, user.UserName, Roles = await users.GetRolesAsync(user), Locked = await users.IsLockedOutAsync(user), Disabled = user.LockoutEnd == DisabledUntil });
+            foreach (var user in items) result.Add(new { user.Id, user.UserName, ActiveSessions=active.GetValueOrDefault(user.Id), Roles = await users.GetRolesAsync(user), Locked = await users.IsLockedOutAsync(user), Disabled = user.LockoutEnd == DisabledUntil });
             return Results.Ok(new { Items = result, Total = total, Page = current, PageSize = size });
         }).RequireAuthorization(policy => policy.RequireRole(AppRoles.Owner, AppRoles.Admin));
+
+        app.MapPut("/api/v1/users/{id}/revoke-sessions", async (string id, HttpContext context, EllamDbContext db, CancellationToken ct) =>
+        {
+            var actor = context.User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrEmpty(actor) || !Guid.TryParse(context.User.FindFirstValue(JwtRegisteredClaimNames.Jti),out var current))
+                return Results.Unauthorized();
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await LockAccountsAsync(db,ct);
+            if (!await IsActiveOwnerSessionAsync(db, actor, context.User, ct)) return Results.Forbid();
+            if (!await db.Users.AnyAsync(x=>x.Id==id,ct)) return Results.NotFound();
+            var now = DateTimeOffset.UtcNow;
+            var count = await db.AuthSessions.Where(x=>x.UserId==id && x.Id!=current && x.RevokedAt==null && x.ExpiresAt>now)
+                .ExecuteUpdateAsync(setters=>setters.SetProperty(x=>x.RevokedAt,now),ct);
+            if (count>0)
+            {
+                db.AccountAuditEvents.Add(new AccountAuditEvent { ActorId=actor, TargetUserId=id, Action="SessionsRevoked", Detail=count.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+                await db.SaveChangesAsync(ct);
+            }
+            await tx.CommitAsync(ct);
+            return Results.Ok(new { revoked=count });
+        }).RequireAuthorization(policy => policy.RequireRole(AppRoles.Owner));
 
         app.MapPut("/api/v1/users/{id}/role", async (string id, ChangeUserRoleRequest request, HttpContext context, UserManager<IdentityUser> users, EllamDbContext db, CancellationToken ct) =>
         {

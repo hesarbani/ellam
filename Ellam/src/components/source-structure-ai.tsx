@@ -11,6 +11,45 @@ type Proposal = { id: string; sourceUrl: string; sourceRevision: number; profile
 type ProposalPage = { items: Proposal[]; totalCount: number; page: number; pageSize: number };
 type StructureJob = { id: string; status: string; attempts: number; lastErrorCode: string | null; createdAt: string; completedAt: string | null };
 type JobPage = { items: StructureJob[]; totalCount: number; page: number; pageSize: number };
+const fieldLabels: Record<string, string> = {
+  name: "نام", phone: "تلفن", email: "ایمیل", website: "وب‌سایت", address: "نشانی",
+  city: "شهر", description: "شرح", category: "دسته", latitude: "عرض جغرافیایی",
+  longitude: "طول جغرافیایی", imageUrl: "تصویر", detail_link: "پیوند جزئیات", category_link: "پیوند دسته",
+};
+
+function ruleRows(rulesJson: string, evidenceJson: string) {
+  try {
+    const fields = JSON.parse(rulesJson).fields;
+    const witnesses = JSON.parse(evidenceJson);
+    if (!Array.isArray(fields) || !Array.isArray(witnesses)) return [];
+    return fields.map(({ name, method, selector }) => {
+      if ([name, method, selector].some(value => typeof value !== "string")) throw Error();
+      const evidence = witnesses.find(item => (item?.Name ?? item?.name) === name);
+      const quote = evidence?.Evidence ?? evidence?.evidence;
+      return { name, method, selector, quote: typeof quote === "string" ? quote : "—" };
+    });
+  } catch { return []; }
+}
+
+function RuleEvidence({ rulesJson, evidenceJson }: { rulesJson: string; evidenceJson: string }) {
+  const rows = ruleRows(rulesJson, evidenceJson);
+  return <>
+    <h4>قواعد پیشنهادی و شواهد هر فیلد</h4>
+    {rows.length ? <div className="table-wrap">
+      <table><thead><tr><th>فیلد</th><th>روش</th><th>انتخابگر</th><th>شاهد ساختاری</th></tr></thead>
+        <tbody>{rows.map(({ name, method, selector, quote }, index) => <tr key={index}>
+          <td>{Object.hasOwn(fieldLabels, name) ? fieldLabels[name] : name}</td><td dir="ltr">{method}</td>
+          <td dir="ltr"><code>{selector}</code></td>
+          <td dir="auto" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxWidth: 450 }}>{quote}</td>
+        </tr>)}</tbody>
+      </table>
+    </div> : <p role="status">برای بررسی این نسخه، جزئیات فنی را باز کنید.</p>}
+    <details><summary>جزئیات فنی</summary>
+      <pre dir="ltr" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rulesJson}</pre>
+      <pre dir="ltr" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{evidenceJson}</pre>
+    </details>
+  </>;
+}
 const jobStatuses: Record<string, string> = { Pending: "در انتظار", Leased: "در حال اجرا", Completed: "تکمیل‌شده", DeadLetter: "خطای نهایی", NeedsReview: "نیازمند بررسی", Paused: "متوقف", Cancelled: "لغوشده" };
 const validationReasons: Record<string, string> = {
   VALIDATED: "قواعد در ارزیابی معتبر شناخته شدند.",
@@ -59,7 +98,6 @@ export function SourceStructureAi({ sourceId, active }: { sourceId: string; acti
   const [proposals, setProposals] = useState<ProposalPage | null>(null);
   const [jobPage, setJobPage] = useState(1);
   const [jobs, setJobs] = useState<JobPage | null>(null);
-  const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
@@ -116,14 +154,14 @@ export function SourceStructureAi({ sourceId, active }: { sourceId: string; acti
     if (!policy || busy) return;
     setBusy(true); setError(""); setMessage("");
     try {
-      const response = await apiFetch(`${base}/structure-ai-policy`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled, allowExternalTransfer: enabled && consent, revision: policy.revision }) });
+      const response = await apiFetch(`${base}/structure-ai-policy`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled, allowExternalTransfer: false, revision: policy.revision }) });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
         if (response.status === 409) await loadPolicy();
         throw new Error(body?.error || body?.detail || "ذخیره تنظیم تحلیل ساختار ممکن نشد.");
       }
       const result: Policy = await response.json();
-      setPolicy(result); setConsent(false); setMessage(result.enabled ? "تحلیل ساختار سایت فعال شد." : "تحلیل ساختار سایت غیرفعال شد.");
+      setPolicy(result); setMessage(result.enabled ? "تحلیل ساختار سایت فعال شد." : "تحلیل ساختار سایت غیرفعال شد.");
       await loadJobs();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "اتصال به سرور برقرار نشد."); }
     finally { setBusy(false); }
@@ -158,8 +196,7 @@ export function SourceStructureAi({ sourceId, active }: { sourceId: string; acti
     <p>این تنظیم مستقل از تحلیل اطلاعات کسب‌وکار است. ساختار نمونه‌هایی از صفحات بررسی و قواعد پیشنهادی با صفحات مستقل ارزیابی می‌شوند. فعال بودن تنظیم تحلیل به معنی فعال بودن پیشنهادها نیست؛ وضعیت و نتیجه بررسی هر پیشنهاد در جدول زیر نمایش داده می‌شود. تنظیم مدل در <Link href="/settings/integrations">اتصال هوش مصنوعی</Link> است.</p>
     {policy && <>
       <p>وضعیت: {policy.enabled ? "فعال" : "غیرفعال"}{policy.provider && <> — ارائه‌دهنده: <span dir="ltr">{policy.provider}</span>، مدل: <span dir="ltr">{policy.model}</span></>}</p>
-      {policy.enabled && policy.externalTransferAuthorized && <p>انتقال داده به ارائه‌دهنده خارجی برای این منبع مجاز شده است.</p>}
-      {!policy.enabled && <label><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /> انتقال خودکار محتوای صفحات این منبع به ارائه‌دهنده خارجی هوش مصنوعی و هزینه احتمالی را می‌پذیرم. برای مدل محلی نیازی به این رضایت نیست.</label>}
+      <p>تحلیل فقط روی نسخهٔ داخلی با مدل محلی انجام می‌شود.</p>
       <div className="dialog-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={() => void save(!policy.enabled)}>{policy.enabled ? "غیرفعال کردن تحلیل ساختار" : "فعال کردن تحلیل ساختار"}</button></div>
     </>}
     {loadError && <p className="form-error" role="alert">{loadError}</p>}{error && <p className="form-error" role="alert">{error}</p>}{message && <p role="status">{message}</p>}
@@ -173,6 +210,6 @@ export function SourceStructureAi({ sourceId, active }: { sourceId: string; acti
     <p>فعال بودن تحلیل فقط اجازه تولید پیشنهاد است. هر پیشنهاد جداگانه ارزیابی می‌شود و تنها قواعد فعال در خزش استفاده می‌شوند؛ نتیجه ارزیابی و علت وضعیت هر نسخه در جدول آمده است.</p>
     <div className="table-wrap"><table><thead><tr><th>صفحه</th><th>نوع صفحه</th><th>وضعیت پروفایل</th><th>نتیجه اعتبارسنجی</th><th>نسخه منبع</th><th>مدل</th><th>تاریخ</th><th>عملیات</th></tr></thead><tbody>{proposals?.items.map((item) => <tr key={item.id}><td dir="ltr">{item.sourceUrl}</td><td>{item.pageType ? pageTypes[item.pageType] ?? item.pageType : "نامشخص"}</td><td><div>{proposalStatus(item)}</div><div>{activationReason(item)}</div></td><td><div>{validationReason(item)}</div>{item.validationConfirmedCount != null && item.validationSampleCount != null && <div>{item.validationConfirmedCount.toLocaleString("fa-IR")} نتیجه تأییدشده از {item.validationSampleCount.toLocaleString("fa-IR")} نمونه</div>}</td><td>{item.sourceRevision.toLocaleString("fa-IR")}</td><td dir="ltr">{item.provider} / {item.model}</td><td>{new Date(item.createdAt).toLocaleString("fa-IR")}</td><td><button type="button" className="button" disabled={busy} onClick={() => void view(item)}>مشاهده پیشنهاد</button></td></tr>)}</tbody></table>{proposals?.items.length === 0 && <div className="empty-state">پیشنهادی ثبت نشده است.</div>}</div>
     {proposals && <Pagination page={proposals.page} pageSize={proposals.pageSize} total={proposals.totalCount} onPageChange={setPage} />}
-    {viewed && <section><h4>قواعد پیشنهادی</h4><pre dir="ltr" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{viewed.rulesJson}</pre><h4>شواهد</h4><pre dir="ltr" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{viewed.evidenceJson}</pre><button type="button" className="button" onClick={() => setViewed(null)}>بستن جزئیات</button></section>}
+    {viewed && <section><RuleEvidence {...viewed}/><button type="button" className="button" onClick={() => setViewed(null)}>بستن جزئیات</button></section>}
   </section>;
 }

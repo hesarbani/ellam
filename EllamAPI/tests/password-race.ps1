@@ -1,3 +1,5 @@
+param([switch]$LocalDB)
+$server = if ($LocalDB) { '(localdb)\MSSQLLocalDB' } else { 'localhost' }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Net.Http
 $api = Join-Path (Split-Path -Parent $PSScriptRoot) 'EllamAPI'
@@ -10,7 +12,7 @@ $process = $null
 $sql = $null
 $client = $null
 try {
-    $env:ConnectionStrings__Ellam = "Server=localhost;Database=$database;Trusted_Connection=True;TrustServerCertificate=True"
+    $env:ConnectionStrings__Ellam = "Server=$server;Database=$database;Trusted_Connection=True;TrustServerCertificate=True"
     $env:Jwt__Key = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
     $env:ASPNETCORE_ENVIRONMENT = 'Development'
     $env:Bootstrap__Username = 'race-owner'
@@ -19,9 +21,9 @@ try {
     $env:Logging__LogLevel__Default = 'Warning'
     Push-Location $api
     try {
-        & dotnet 'bin\Release\net9.0\EllamAPI.dll' --initialize *> $null
+        & dotnet 'bin\Release\net10.0\EllamAPI.dll' --initialize *> $null
         if ($LASTEXITCODE -ne 0) { throw 'Test initialization failed' }
-        $process = Start-Process dotnet -ArgumentList @('bin\Release\net9.0\EllamAPI.dll','--urls','http://127.0.0.1:5121') -WorkingDirectory $api -PassThru -WindowStyle Hidden -RedirectStandardOutput "$prefix.out" -RedirectStandardError "$prefix.err"
+        $process = Start-Process dotnet -ArgumentList @('bin\Release\net10.0\EllamAPI.dll','--urls','http://127.0.0.1:5121') -WorkingDirectory $api -PassThru -WindowStyle Hidden -RedirectStandardOutput "$prefix.out" -RedirectStandardError "$prefix.err"
         $base = 'http://127.0.0.1:5121'
         $ready = $false
         for ($i = 0; $i -lt 80; $i++) { try { if ((Invoke-WebRequest "$base/health/live" -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200) { $ready = $true; break } } catch { Start-Sleep -Milliseconds 250 } }
@@ -31,7 +33,7 @@ try {
         $null = Invoke-RestMethod "$base/api/v1/auth/login" -Method Post -Headers $headers -ContentType 'application/json' -Body $login -SessionVariable owner
         $cookie = $owner.Cookies.GetCookies([uri]$base)['ellam_access'].Value
         if (!$cookie) { throw 'Login cookie missing' }
-        $sql = [System.Data.SqlClient.SqlConnection]::new("Server=localhost;Database=$database;Integrated Security=True;TrustServerCertificate=True;Connection Timeout=5")
+        $sql = [System.Data.SqlClient.SqlConnection]::new("Server=$server;Database=$database;Integrated Security=True;TrustServerCertificate=True;Connection Timeout=5")
         $sql.Open(); $lock = $sql.CreateCommand()
         $lock.CommandText = "BEGIN TRANSACTION; DECLARE @r int; EXEC @r=sp_getapplock @Resource='Ellam.Accounts', @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=15000; IF @r < 0 THROW 51000, 'test lock failed', 1;"
         [void]$lock.ExecuteNonQuery()
@@ -100,7 +102,7 @@ try {
     if ($client) { $client.Dispose() }
     if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force; $process.WaitForExit() }
     if ($database -notmatch '^EllamPasswordRace_[a-f0-9]{32}$') { throw 'Unexpected test database name' }
-    $master = [System.Data.SqlClient.SqlConnection]::new('Server=localhost;Database=master;Integrated Security=True;TrustServerCertificate=True;Connection Timeout=5')
+    $master = [System.Data.SqlClient.SqlConnection]::new("Server=$server;Database=master;Integrated Security=True;TrustServerCertificate=True;Connection Timeout=5")
     try { $master.Open(); $command = $master.CreateCommand(); $command.CommandText = "IF DB_ID(N'$database') IS NOT NULL BEGIN ALTER DATABASE [$database] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$database]; END"; [void]$command.ExecuteNonQuery() } finally { $master.Dispose() }
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
     foreach ($path in @("$prefix.out", "$prefix.err")) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }

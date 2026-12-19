@@ -8,6 +8,23 @@ namespace EllamAPI.BackgroundJobs;
 // workers and API instances sharing SQL. No network request is made in the lock.
 public static class DomainRequestThrottle
 {
+    // A server-directed hold must reject manual requests too, without occupying
+    // a worker or confusing the hold with the normal request spacing.
+    public static string RetryKey(string host) => "retry:" + Convert.ToHexStringLower(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(host.TrimEnd('.').ToLowerInvariant())));
+
+    public static async Task RetryPolicyAsync(EllamDbContext db, string host, int? seconds, CancellationToken ct)
+    {
+        var key = RetryKey(host);
+        if (seconds is > 0)
+        {
+            await DeferAsync(db, key, TimeSpan.FromSeconds(seconds.Value), ct);
+            return;
+        }
+        var blocked = await db.Database.SqlQuery<int>($"SELECT 1 AS [Value] FROM [CrawlDomainThrottles] WHERE [Host]={key} AND [NextAllowedAt]>SYSDATETIMEOFFSET()").AnyAsync(ct);
+        if (blocked) throw new Application.DiscoveryPreviewException("مهلت انتظار تعیین‌شده توسط منبع هنوز تمام نشده است.", 429, "SOURCE_RETRY_AFTER");
+    }
+
     public static async Task DeferAsync(EllamDbContext db, string key, TimeSpan duration, CancellationToken ct)
     {
         key = key.TrimEnd('.').ToLowerInvariant();

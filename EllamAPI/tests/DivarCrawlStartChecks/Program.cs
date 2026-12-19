@@ -16,7 +16,8 @@ using Microsoft.Extensions.Options;
 
 static void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
 var database = "EllamDivarStart_" + Guid.NewGuid().ToString("N");
-var connection = $"Server=localhost;Database={database};Trusted_Connection=True;TrustServerCertificate=True";
+var server = args.Contains("--localdb") ? @"(localdb)\MSSQLLocalDB" : "localhost";
+var connection = $"Server={server};Database={database};Trusted_Connection=True;TrustServerCertificate=True";
 var builder = WebApplication.CreateBuilder();
 builder.Logging.ClearProviders();
 builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -76,6 +77,30 @@ try
     var genericDb = genericVerify.ServiceProvider.GetRequiredService<EllamDbContext>();
     var genericPage = await genericDb.CrawlPages.AsNoTracking().SingleAsync(x => x.RunId == genericRunId);
     Check(genericPage.Url == "https://example.com/directory/category" && genericPage.Depth == 0, "generic custom seed was not persisted as the crawl root");
+    var statusPath = genericPath + "-runs?page=1&pageSize=1&activeFirst=true";
+    var testRun = await genericDb.CrawlRuns.SingleAsync(x => x.Id == genericRunId);
+    var testJob = await genericDb.QueuedJobs.SingleAsync(x => x.Id == testRun.JobId);
+    testJob.LastErrorCode = "SOURCE_FETCH_TIMEOUT";
+    testJob.AvailableAt = DateTimeOffset.UtcNow.AddMinutes(5);
+    genericDb.CrawlDomainThrottles.Add(new CrawlDomainThrottle { Host = DomainRequestThrottle.RetryKey("example.com"), NextAllowedAt = DateTimeOffset.UtcNow.AddMinutes(3) });
+    await genericDb.SaveChangesAsync();
+    using var pending = JsonDocument.Parse(await client.GetStringAsync(statusPath));
+    var row = pending.RootElement.GetProperty("items")[0];
+    Check(row.GetProperty("lastRetryReason").GetString() == "SOURCE_FETCH_TIMEOUT" &&
+        row.GetProperty("nextAttemptAt").GetDateTimeOffset() > DateTimeOffset.UtcNow &&
+        row.GetProperty("hostAvailableAt").GetDateTimeOffset() > DateTimeOffset.UtcNow, "Missing retry details");
+    var controlPath = genericPath + "-runs/" + genericRunId + "/";
+    Check((await client.PostAsync(controlPath + "pause", null)).IsSuccessStatusCode, "pause failed");
+    using var paused = JsonDocument.Parse(await client.GetStringAsync(statusPath));
+    Check(paused.RootElement.GetProperty("items")[0].GetProperty("canResume").GetBoolean(), "paused job cannot resume");
+    Check((await client.PostAsync(controlPath + "resume", null)).IsSuccessStatusCode, "resume failed");
+    genericDb.ChangeTracker.Clear();
+    testJob = await genericDb.QueuedJobs.SingleAsync(x => x.Id == testRun.JobId);
+    testJob.Status = QueuedJobStatus.DeadLetter;
+    testJob.LastErrorCode = "SOURCE_FETCH_SECRET";
+    await genericDb.SaveChangesAsync();
+    var failed = await client.GetStringAsync(statusPath);
+    Check(!failed.Contains("SECRET") && failed.Contains("CRAWL_ERROR") && JsonDocument.Parse(failed).RootElement.GetProperty("items")[0].GetProperty("resumeBlockReason").GetString() is not null, "unexpected failure details");
     Console.WriteLine("Divar crawl start HTTP and SQL checks passed.");
 }
 finally

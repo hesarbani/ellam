@@ -16,7 +16,7 @@ namespace EllamAPI;
 // configuration. Never include remote bodies, auth headers or bot URLs in errors.
 public sealed class ChannelTransport
 {
-    private static readonly ChannelTransport Default = new(new HttpClient(new SocketsHttpHandler
+    internal static readonly ChannelTransport Default = new(new HttpClient(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
         UseCookies = false,
@@ -24,20 +24,20 @@ public sealed class ChannelTransport
     }) { MaxResponseContentBufferSize = 256 * 1024 });
 
     private readonly HttpClient http;
-    internal ChannelTransport(HttpClient http) => this.http = http;
+    public ChannelTransport(HttpClient http) => this.http = http;
 
     public static Task<string> TestAsync(string type, IConfigurationSection config, CancellationToken ct) =>
         Default.Execute(type, config, null, ct);
 
     public static Task<string> SendAsync(string type, IConfigurationSection config, string recipient, string subject, string text, CancellationToken ct,
-        string? mediaType = null, string? mediaUrl = null)
+        string? mediaType = null, string? mediaUrl = null, Guid? requestId = null)
     {
         if (string.IsNullOrWhiteSpace(recipient) || recipient.Any(char.IsControl) || string.IsNullOrWhiteSpace(text))
             throw new ArgumentException("Invalid destination or empty message.");
-        return Default.Execute(type, config, new Outgoing(recipient.Trim(), subject, text, mediaType, mediaUrl), ct);
+        return Default.Execute(type, config, new Outgoing(recipient.Trim(), subject, text, mediaType, mediaUrl, requestId), ct);
     }
 
-    internal sealed record Outgoing(string To, string Subject, string Text, string? MediaType = null, string? MediaUrl = null);
+    internal sealed record Outgoing(string To, string Subject, string Text, string? MediaType = null, string? MediaUrl = null, Guid? RequestId = null);
     private const string Verified = "اتصال به حساب سرویس‌دهنده بررسی شد.";
 
     private static string Required(IConfigurationSection config, string key) =>
@@ -247,7 +247,7 @@ public sealed class ChannelTransport
         var body = JsonSerializer.Serialize(new
         {
             action = m is null ? "test" : "send", type, recipient = m?.To, subject = m?.Subject, text = m?.Text,
-            requestId = Guid.NewGuid()
+            requestId = m?.RequestId ?? Guid.NewGuid()
         });
         var time = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
         var mac = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(time + "." + body));

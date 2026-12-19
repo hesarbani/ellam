@@ -11,7 +11,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EllamAPI;
 
-public static class ChannelGateway
+public static partial class ChannelGateway
 {
     public sealed record VisitorMessage(string? Name, string? Content, Guid ClientRequestId);
     public sealed record Reply(string? Content, Guid? ClientRequestId, string? MediaType = null, string? MediaUrl = null);
@@ -80,7 +80,7 @@ public static class ChannelGateway
             .Where(x => x.ChannelId.HasValue && x.CreatedAt >= today)
             .GroupBy(x => x.ChannelId!.Value)
             .Select(g => new { Id = g.Key, Inbound = g.Count(m => m.Direction == "Inbound"),
-                Outbound = g.Count(m => m.Direction == "Outbound" && m.Status == "Sent" && m.ExternalId != null) })
+                Outbound = g.Count(m => m.Direction == "Outbound" && m.ExternalId != null && !m.ExternalId.StartsWith("sms:") && !m.ExternalId.StartsWith("campaign:")) })
             .ToDictionaryAsync(x => x.Id, ct);
         return Results.Ok(rows.Select(c => {
             var account = Account(config, c.Id);
@@ -88,6 +88,7 @@ public static class ChannelGateway
             return new { c.Id, c.Name, c.Type, c.Status, c.Direction, c.Notes, c.Revision, c.CreatedAt, c.UpdatedAt,
                 c.DailyLimit, c.IntervalSeconds, c.WorkStart, c.WorkEnd, c.AssignedTo, c.LastError,
                 configured = Configured(c, account), setupKeys = Keys(c, account),
+                deliveryHook = c.Type == "Sms" && !string.IsNullOrWhiteSpace(account["BridgeUrl"]) && account["DeliverySecret"] is {Length: >= 32},
                 inboundToday = count?.Inbound ?? 0, outboundToday = count?.Outbound ?? 0 };
         }));
     }
@@ -96,10 +97,13 @@ public static class ChannelGateway
     {
         var group = app.MapGroup("/api/v1/communications");
         group.MapPost("/channels/{id:guid}/send", Send).RequireAuthorization(p => p.RequireRole(AppRoles.Owner, AppRoles.Admin, AppRoles.Sales));
+        group.MapPost("/channels/{id:guid}/sms/prepare", PrepareSms).RequireAuthorization(p => p.RequireRole(AppRoles.Owner, AppRoles.Admin, AppRoles.Sales));
+        group.MapPost("/channels/{id:guid}/sms/{requestId:guid}/stop", StopSms).RequireAuthorization(p => p.RequireRole(AppRoles.Owner, AppRoles.Admin, AppRoles.Sales));
         group.MapPost("/channels/{id:guid}/test", Test).RequireAuthorization(p => p.RequireRole(AppRoles.Owner, AppRoles.Admin));
         group.MapPost("/messages/{id:guid}/reply", SendReply).RequireAuthorization(p => p.RequireRole(AppRoles.Owner, AppRoles.Admin, AppRoles.Sales));
         group.MapGet("/hooks/{id:guid}", Verify).RequireRateLimiting("visitor");
         group.MapPost("/hooks/{id:guid}", Receive).RequireRateLimiting("channel-hook");
+        group.MapPost("/hooks/{id:guid}/delivery", Delivery).RequireRateLimiting("channel-hook");
         var site = group.MapGroup("/public/{id:guid}").RequireRateLimiting("visitor");
         site.MapGet("/", ReadChat);
         site.MapPost("/", Submit);
@@ -206,7 +210,7 @@ public static class ChannelGateway
     }
 
     public sealed record Outgoing(string? Recipient,string? Subject,string? Content,Guid ClientRequestId,
-        string? MediaType = null, string? MediaUrl = null);
+        string? MediaType = null, string? MediaUrl = null, Guid? ContactId = null, string? Purpose = null);
 
     static async Task<IResult> SendReply(Guid id, Reply input, EllamDbContext db, IConfiguration config, ClaimsPrincipal user, CancellationToken ct)
     {
@@ -223,7 +227,7 @@ public static class ChannelGateway
         => Dispatch(id,input,null,db,config,user,ct);
 
     static async Task<IResult> Dispatch(Guid id, Outgoing input, CommunicationMessage? original, EllamDbContext db,
-        IConfiguration config, ClaimsPrincipal user, CancellationToken ct)
+        IConfiguration config, ClaimsPrincipal user, CancellationToken ct, bool prepareSms = false)
     {
         var actor = user.FindFirstValue(ClaimTypes.NameIdentifier);
         if (actor == null) return Results.Unauthorized();
@@ -238,11 +242,14 @@ public static class ChannelGateway
         var today = Midnight;
         var key = "send:" + input.ClientRequestId.ToString("N");
         // Claim the request before network I/O; no automatic retry after uncertain provider acceptance.
-        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted,ct);
+        await using var tx = await db.Database.BeginTransactionAsync(prepareSms || input.ContactId.HasValue ? IsolationLevel.Serializable : IsolationLevel.ReadCommitted,ct);
         var row = await db.CommunicationChannels.FromSqlInterpolated(
             $"SELECT * FROM [CommunicationChannels] WITH (UPDLOCK,HOLDLOCK) WHERE Id = {id}").SingleOrDefaultAsync(ct);
         if (row is null || row.Status != "Active" || row.Direction == "Inbound" || row.Type is "Manual" or "WebForm" || !Configured(row,account))
             return Results.BadRequest(new { error = "کانال برای ارسال آماده نیست." });
+        var independentSms = original == null && row.Type == "Sms";
+        if (!independentSms && (prepareSms || input.ContactId.HasValue || input.Purpose != null))
+            return Results.BadRequest(new { error = "نوع کانال با درخواست تطابق ندارد." });
         if ((input.MediaType != null || input.MediaUrl != null) &&
             (row.Type != "WhatsApp" || account["BridgeUrl"] != null || input.MediaType is not ("image" or "document") ||
              input.Content.Length > 1024 || input.MediaUrl?.Length > 2048 || !Uri.TryCreate(input.MediaUrl,UriKind.Absolute,out var url) ||
@@ -265,41 +272,100 @@ public static class ChannelGateway
             if (!local.IsBetween(TimeOnly.Parse(row.WorkStart,CultureInfo.InvariantCulture),TimeOnly.Parse(row.WorkEnd,CultureInfo.InvariantCulture)))
                 return Results.BadRequest(new { error = "اکنون خارج از ساعت فعالیت کانال است." });
         }
-        var sent = db.CommunicationMessages.Where(m => m.ChannelId == id && m.Direction == "Outbound" && m.ExternalId != null);
+        var sent = db.CommunicationMessages.Where(m => m.ChannelId == id && m.Direction == "Outbound" && m.ExternalId != null && !m.ExternalId.StartsWith("sms:") && !m.ExternalId.StartsWith("campaign:"));
         if (await sent.AnyAsync(m => m.ExternalId == key,ct))
             return Results.Conflict(new {error = "این درخواست قبلاً ثبت شده است. صندوق خروجی را بررسی کنید."});
         var cutoff = now.AddSeconds(-row.IntervalSeconds);
         if (await sent.CountAsync(m => m.CreatedAt >= today,ct) >= row.DailyLimit || await sent.AnyAsync(m => m.CreatedAt > cutoff,ct))
             return Results.Json(new { error = "سقف روزانه یا فاصله زمانی مجاز ارسال رعایت نشده است." },statusCode:429);
-        var message = new CommunicationMessage {
-            ChannelId = id, ThreadKey = original?.ThreadKey ?? Hash(recipient), ReplyToId = original?.Id,
-            Sender = recipient, Subject = string.IsNullOrWhiteSpace(input.Subject) ? row.Name : input.Subject.Trim(),
-            Direction = "Outbound", Status = "Sending", Content = input.Content.Trim() + (input.MediaUrl == null ? "" : "\n" + input.MediaUrl), CreatedBy = actor, ExternalId = key
-        };
-        db.CommunicationMessages.Add(message);
+        var subject = string.IsNullOrWhiteSpace(input.Subject) ? row.Name : input.Subject.Trim();
+        CommunicationMessage message;
+        if (independentSms)
+        {
+            var pendingKey = "sms:" + input.ClientRequestId.ToString("N");
+            var draft = await db.CommunicationMessages.SingleOrDefaultAsync(m => m.ChannelId == id && m.ExternalId == pendingKey, ct);
+            if (!await CanText(db, input, recipient, ct))
+                return Results.BadRequest(new { error = "شماره باید متعلق به مخاطب، بدون منع تماس و دارای رضایت فعال پیامک برای همین هدف باشد." });
+            if (prepareSms)
+            {
+                if (draft != null) return Results.Conflict(new { error = "این درخواست قبلاً ثبت شده است." });
+                draft = new CommunicationMessage {
+                    ChannelId = id, ContactId = input.ContactId, ThreadKey = Hash(recipient), Sender = recipient,
+                    Subject = subject, Content = input.Content.Trim(), Direction = "Outbound", Status = "Draft",
+                    CreatedBy = actor, ExternalId = pendingKey
+                };
+                db.CommunicationMessages.Add(draft);
+                db.CommunicationReceipts.Add(new() { MessageId = draft.Id, ActorId = actor, Kind = "SmsConsent", Status = "Prepared", Details = input.Purpose! });
+                await db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                return Results.Ok(new { draft.Id, enabled = SmsPolicy.Enabled(account["EnableIndependentSms"]) });
+            }
+            if (!SmsPolicy.Enabled(account["EnableIndependentSms"]))
+                return Results.Conflict(new { error = "ارسال مستقل پیامک برای این حساب غیرفعال است." });
+            if (draft == null || !SmsPolicy.Matches(draft, actor, input.ContactId, recipient, subject, input.Content.Trim(), now))
+                return Results.Conflict(new { error = "درخواست متوقف، منقضی یا تغییر کرده است. بررسی رضایت را دوباره انجام دهید." });
+            var purpose = await db.CommunicationReceipts.Where(r => r.MessageId == draft.Id && r.Kind == "SmsConsent" && r.Status == "Prepared")
+                .Select(r => r.Details).SingleOrDefaultAsync(ct);
+            if (purpose != input.Purpose) return Results.Conflict(new { error = "هدف پیام تغییر کرده است." });
+            message = draft;
+            message.Status = "Sending";
+            message.ExternalId = key;
+            message.CreatedAt = message.UpdatedAt = DateTimeOffset.UtcNow;
+            message.Revision++;
+        }
+        else
+        {
+            message = new CommunicationMessage {
+                ChannelId = id, ThreadKey = original?.ThreadKey ?? Hash(recipient), ReplyToId = original?.Id,
+                Sender = recipient, Subject = subject,
+                Direction = "Outbound", Status = "Sending", Content = input.Content.Trim() + (input.MediaUrl == null ? "" : "\n" + input.MediaUrl), CreatedBy = actor, ExternalId = key
+            };
+            db.CommunicationMessages.Add(message);
+        }
+        if (row.Type == "Sms" && !string.IsNullOrWhiteSpace(account["BridgeUrl"]) && account["DeliverySecret"] is {Length: >= 32})
+            db.CommunicationReceipts.Add(new() {MessageId=message.Id,ActorId=actor,Kind="BridgeDelivery",Status="Reserved"});
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
 
+        return await SubmitReserved(db,row,message,actor,account,input,ChannelTransport.Default);
+    }
+
+    private static async Task<IResult> SubmitReserved(EllamDbContext db, CommunicationChannel row, CommunicationMessage message,
+        string actor, IConfigurationSection account, Outgoing input, ChannelTransport transport)
+    {
+        var recipient = message.Sender;
+        var id = row.Id;
         string details;
+        bool accepted;
         try
         {
             details = row.Type == "LiveChat" ? "پاسخ در گفتگوی سایت ثبت شد." :
-                await ChannelTransport.SendAsync(row.Type,account,recipient,message.Subject,input.Content.Trim(),CancellationToken.None,input.MediaType,input.MediaUrl);
-            message.Status = "Sent";
+                await transport.Execute(row.Type,account,new ChannelTransport.Outgoing(recipient,message.Subject,input.Content!.Trim(),input.MediaType,input.MediaUrl,message.Id),CancellationToken.None);
+            accepted = true;
         }
         catch (Exception)
         {
-            message.Status = "Failed";
+            accepted = false;
             details = "پذیرش تأیید نشد. پیش از تلاش مجدد وضعیت را نزد ارائه‌دهنده بررسی کنید.";
         }
-        message.Revision++;
-        message.UpdatedAt = DateTimeOffset.UtcNow;
+        // A signed callback may precede the synchronous response. Never roll back terminal delivery.
+        db.Entry(message).State = EntityState.Detached;
+        await using var outcome = await db.Database.BeginTransactionAsync(CancellationToken.None);
+        message = await LockedMessage(db, id, message.Id, CancellationToken.None) ?? throw new InvalidOperationException();
+        if (message.Status == "Sending")
+        {
+            message.Status = accepted ? "Sent" : "Unconfirmed";
+            message.Revision++;
+            message.UpdatedAt = DateTimeOffset.UtcNow;
+        }
         db.CommunicationReceipts.Add(new() { MessageId = message.Id, ActorId = actor,
-            Kind = row.Type, Status = message.Status == "Sent" ? "Accepted" : "Unconfirmed", Details = details });
+            Kind = row.Type, Status = accepted ? "Accepted" : "Unconfirmed", Details = details });
         await db.SaveChangesAsync(CancellationToken.None);
+        await outcome.CommitAsync(CancellationToken.None);
         await db.CommunicationChannels.Where(c => c.Id == id).ExecuteUpdateAsync(setters =>
-            setters.SetProperty(c => c.LastError, message.Status == "Failed" ? details : (string?)null),CancellationToken.None);
-        return message.Status == "Sent" ? Results.Ok(new { message = row.Type == "LiveChat" ? details : "درخواست توسط سرویس پذیرفته شد.", message.Id })
+            setters.SetProperty(c => c.LastError, message.Status == "Unconfirmed" ? details : (string?)null),CancellationToken.None);
+        if (message.Status == "Undeliverable") return Results.Json(new {error="درگاه عدم تحویل پیام را تأیید کرد."},statusCode:502);
+        return message.Status is "Sent" or "Delivered" ? Results.Ok(new { message = row.Type == "LiveChat" ? details : "درخواست توسط سرویس پذیرفته شد.", message.Id })
             : Results.Json(new { error = details },statusCode:502);
     }
 }

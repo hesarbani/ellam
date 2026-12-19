@@ -4,8 +4,8 @@
 
 ## پیش‌نیازهای Production
 
-- از Windows Server پشتیبانی‌شده و runtime میزبانی ASP.NET Core مطابق target پروژه استفاده کنید؛ .NET 9 پیش از استقرار عمومی باید به نسخهٔ LTS پشتیبانی‌شده ارتقا یابد.
-- API و Next.js را پشت reverse proxy با گواهی TLS معتبر قرار دهید. proxy باید HTTP را به HTTPS هدایت کند و API را فقط از شبکهٔ proxy در دسترس بگذارد. برنامه در خارج Development درخواست غیر HTTPS را رد می‌کند؛ در TLS termination، proxy باید HTTPS را تا Kestrel حفظ کند یا یک راهکار forwarded-header محدود به proxyهای مشخص پیاده شود. اعتماد به `X-Forwarded-*` عمومی ممنوع است.
+- برای انتشار از Windows Server پشتیبانی‌شده و runtime میزبانی ASP.NET Core مطابق هدف انتشار .NET 10 LTS استفاده کنید.
+- API و Next.js را پشت reverse proxy با گواهی TLS معتبر قرار دهید. proxy باید HTTP را به HTTPS هدایت کند و API را فقط از شبکهٔ proxy در دسترس بگذارد. برنامه در خارج Development درخواست غیر HTTPS را رد می‌کند؛ در TLS termination، proxy باید HTTPS را تا Kestrel حفظ کند یا از فهرست مجاز آدرس‌های پراکسی استفاده کند. اعتماد به `X-Forwarded-*` عمومی ممنوع است.
 - تنظیمات لازم API را از secret store یا متغیرهای محیطی سرویس بارگذاری کنید: `ConnectionStrings__Ellam` با `Encrypt=True;TrustServerCertificate=False`، `Jwt__Key` با حداقل ۳۲ بایت تصادفی، `Frontend__Origin` دقیقاً برابر origin HTTPS فرانت، `ASPNETCORE_ENVIRONMENT=Production`، `AiSettings__Directory` مسیر مطلق پایدار و `ForwardedHeaders__KnownProxies__0` با IP دقیق proxy TLS. API فقط یک hop و IPهای اعلام‌شده را برای `X-Forwarded-For` و `X-Forwarded-Proto` می‌پذیرد؛ proxy باید headerهای ورودی کاربر را پاک/بازنویسی و هر دو header را ارسال کند. دسترسی مستقیم به Kestrel را با firewall ببندید.
 - `AiSettings__Directory` و پروفایل Windows سرویس باید پس از restart/تعویض نسخه پایدار بمانند. کلیدهای AI و token منابع با DPAPI `CurrentUser` رمز می‌شوند؛ اجرای برنامه با حساب Windows دیگر، پروفایل unload شده یا انتقال ciphertext به ماشین دیگر امکان رمزگشایی را از بین می‌برد. فقط حساب سرویس مجاز به خواندن/نوشتن پوشه باشد.
 - حساب سرویس حداقل مجوز لازم را داشته باشد. SQL login/Windows identity فقط مجوزهای لازم برنامه و migration کنترل‌شده را داشته باشد؛ دسترسی `sysadmin` به runtime ندهید. migrationها را با هویت استقرار جداگانه و پس از backup اعمال کنید.
@@ -20,34 +20,79 @@
 5. قبل از بازگشایی ترافیک، ورود، مجوز role، CORS، cookie امن، خواندن secretهای رمز‌شده، workerها و یک جریان sandbox را بررسی کنید. sandbox پیام واقعی ارسال نمی‌کند.
 6. اگر readiness یا آزمون دود ناموفق بود، ترافیک را به نسخه قبلی برگردانید. rollback دیتابیس فقط با آزمون restore و ارزیابی سازگاری migration انجام شود؛ backup را مستقیماً روی پایگاه جاری restore نکنید.
 
-## Backup و آزمون بازیابی
+## کنترل بسته و سلامت
 
-اسکریپت `ops/Backup-EllamDatabase.ps1` یک backup فشردهٔ copy-only با checksum می‌سازد و `RESTORE VERIFYONLY` را اجرا می‌کند. مسیر مقصد باید روی volume محدودشده و رمزگذاری‌شده باشد و نسخهٔ دوم طبق سیاست سازمان به محل جداگانه منتقل شود.
-
-نمونهٔ اجرای backup:
+از پوشهٔ EllamAPI ابتدا پوشه‌های جداگانهٔ خروجی نهایی را بررسی کنید. در اجرای پس از نصب، آدرس HTTPS واقعی API را هم بدهید. درخواست سلامت با تغییر مسیر یا گواهی نامعتبر پذیرفته نمی‌شود.
 
 ```powershell
-.\ops\Backup-EllamDatabase.ps1 -Server 'SQL01' -Database 'Ellam' -BackupDirectory 'E:\EllamBackups'
+.\ops\Test-EllamRelease.ps1 -ApiDirectory 'D:\Release\api' -UiDirectory 'D:\Release\web'
+.\ops\Test-EllamRelease.ps1 -ApiDirectory 'D:\Release\api' -UiDirectory 'D:\Release\web' -ApiOrigin 'https://api.example.invalid'
 ```
 
-برای SQL authentication، `ELLAM_SQL_USER` و `ELLAM_SQL_PASSWORD` را فقط در secret store/محیط امن فرایند قرار دهید؛ اسکریپت رمز را موقتاً از متغیر `SQLCMDPASSWORD` می‌خواند و آن را به آرگومان command line نمی‌فرستد. در حالت Windows Integrated، اسکریپت با هویت جاری اجرا می‌شود.
+ابزار، ساختار بستهٔ API برای net10.0 و Next.js را بررسی می‌کند. مسیرهای دارای پیوند و فایل‌هایی مانند ‎.env و کلید خصوصی رد می‌شوند. کنترل نام فایل تضمینی برای نبود راز در محتوای فایل‌ها نمی‌دهد. مقدار SHA256 فایل اصلی و شناسهٔ ساخت وب را با خروجی فرایند ساخت قابل اعتماد مقایسه کنید. پاسخ HealthChecked فقط هنگام ارائهٔ نشانی و موفقیت هر دو درخواست مثبت است.
 
-برای تمرین restore، از یک backup تاییدشده و نام مقصد تازه با پیشوند `EllamRestore_` استفاده کنید. اسکریپت مقصد Production را مسدود می‌کند و `-ConfirmRestore` را لازم دارد:
+## پشتیبان‌گیری و تمرین بازیابی
+
+اسکریپت‌های این بخش با Windows PowerShell 5.1 و System.Data.SqlClient اجرا می‌شوند. برای SQL Server غیرمحلی و هر نمونهٔ معمولی به اتصال رمزگذاری‌شده و گواهی معتبر نیاز است. استثنا به نمونهٔ LocalDB با هویت ویندوز محدود است. حساب ویندوز مجاز اولویت دارد. در صورت استفاده از حساب SQL هر دو متغیر `ELLAM_SQL_USER` و `ELLAM_SQL_PASSWORD` را از مخزن امن برای همان فرایند تأمین کنید.
+
+مقصد پشتیبان یک پوشهٔ از قبل ایجادشده روی سرور SQL یا مسیر UNC است. حساب سرویس SQL باید روی آن مجوز لازم را داشته باشد. از فضای رمزگذاری‌شده با ACL محدود و نسخهٔ دوم مستقل استفاده کنید. عملیات کپی کامل COPY_ONLY، checksum و VERIFYONLY انجام می‌شود. در Express فشرده‌سازی خاموش است و برای سایر نسخه‌ها می‌توان از `-NoCompression` استفاده کرد. نام فایل شامل زمان UTC و شناسهٔ تصادفی است. مقصد را از خروجی همان اجرا بخوانید.
 
 ```powershell
-.\ops\Restore-EllamDatabase.ps1 -Server 'SQL01' -BackupFile 'E:\EllamBackups\Ellam-YYYYMMDD-HHMMSS.bak' -TargetDatabase 'EllamRestore_Drill' -ConfirmRestore -WhatIf
+$backup = .\ops\Backup-EllamDatabase.ps1 -Server SQL01 -Database Ellam -BackupDirectory 'E:\EllamBackups'
+$target = 'EllamRestore_' + [guid]::NewGuid().ToString('N')
+.\ops\Restore-EllamDatabase.ps1 -Server SQL01 -BackupFile $backup.BackupPath -ExpectedDatabase Ellam -TargetDatabase $target -ConfirmRestore -WhatIf
 ```
 
-پس از بازبینی مقصد و حذف `-WhatIf`، restore انجام می‌شود. سپس API staging را به دیتابیس بازیابی‌شده وصل کنید و readiness، شمار رکوردهای کلیدی، فایل‌های ضمیمه و secretهای DPAPI را جداگانه بررسی کنید. backup SQL شامل پوشهٔ secretها و فایل‌های بارگذاری‌شده نیست؛ آن‌ها باید با ACL محدود، backup رمزگذاری‌شده و آزمون بازیابی مستقل داشته باشند. مدت نگهداشت، RPO و RTO باید توسط مالک سرویس تعیین و آزموده شوند.
+برای کار دوره‌ای، در Task Scheduler با هویت نگهداری مجاز، فرمان powershell.exe با آرگومان‌های `-NoProfile -NonInteractive -File "D:\Ellam\ops\Backup-EllamDatabase.ps1" -Server SQL01 -Database Ellam -BackupDirectory "E:\EllamBackups"` را تنظیم کنید. بازه را مطابق RPO انتخاب کنید، اجرای هم‌پوشان را ببندید و برای کد خروجی غیرصفر، کمبود فضا و تأخیر آخرین نسخهٔ تأییدشده هشدار بگذارید. این نسخهٔ کامل به‌تنهایی بازیابی نقطه‌ای را فراهم نمی‌کند. نیاز به پشتیبان لاگ، مدت نگهداشت، RPO و RTO را با مالک سرویس تعیین کنید.
+
+پس از کنترل مقصد و فضای آزاد، حذف `-WhatIf` بازیابی را آغاز می‌کند. فقط نسخهٔ کامل تک‌مجموعه‌ای با checksum و فایل‌های داده و لاگ معمولی پذیرفته می‌شود. بازیابی روی پایگاه تازه با پیشوند EllamRestore_ و مسیرهای فیزیکی تازه در پوشه‌های پیش‌فرض نمونه انجام می‌شود. موفقیت به نتیجهٔ DBCC CHECKDB نیز وابسته است. در صورت خطا، پایگاه ناقص احتمالی را پیش از هر اقدامی بررسی کنید.
+
+پیش از اجرای API روی نسخهٔ بازیابی‌شده، محیط staging را از درگاه‌های واقعی و اینترنت جدا کنید. صف‌های فعال، اطلاعات تماس و دسترسی‌های بازیابی‌شده می‌توانند باعث اجرای ناخواسته شوند. شمار رکوردها و سلامت برنامه را با مدل آزمایشی بررسی کنید. اسرار و فایل‌های خارج SQL به پشتیبان‌گیری و آزمون جداگانه نیاز دارند.
+
+```powershell
+.\ops\Test-EllamRecovery.ps1
+```
+
+این تمرین تنها از دو پایگاه تصادفی LocalDB و یک رکورد نمونه استفاده می‌کند و پس از موفقیت، فایل آزمایش و هر دو پایگاه را پاک می‌کند.
 
 ## پایش، رخداد و نگهداری
 
 - لاگ stdout را به جمع‌آورندهٔ محافظت‌شده بفرستید؛ access token، cookie، رمز، کلید AI، headerهای Authorization و متن/اطلاعات تماس را ثبت نکنید. دسترسی و مدت نگهداشت logها محدود باشد.
 - برای API، UI، SQL، فضای دیسک، صف کار، نرخ خطا/429، backup و انقضای TLS هشدار تعریف کنید. endpointهای health را از دسترسی عمومی محدود کنید.
 - برای رخداد امنیتی: دسترسی ورودی را محدود کنید، نشست‌های کاربر مشکوک را revoke کنید، کلیدهای JWT/provider افشاشده را rotate کنید، audit و logها را حفظ کنید و سلامت/restore را قبل از بازگشایی بررسی کنید.
-- ماهانه patchهای Windows, .NET, Node.js و وابستگی‌ها را ارزیابی کنید؛ پیش از ارتقای dependency، build/lint و آزمون‌های پروژه اجرا شوند. .NET 9 خارج از پشتیبانی باید برنامهٔ ارتقا به LTS پشتیبانی‌شده داشته باشد.
+- ماهانه patchهای Windows, .NET, Node.js و وابستگی‌ها را ارزیابی کنید؛ پیش از ارتقای dependency، build/lint و آزمون‌های پروژه اجرا شوند.
 - ماهانه restore آزمایشی در staging و حداقل فصلی تمرین بازیابی کامل سرویس/فایل‌ها انجام دهید؛ تاریخ، نسخهٔ backup، زمان بازیابی و نتیجه ثبت شوند.
 
-## وضعیت فعلی
+## محدودهٔ اعتبارسنجی
 
-کد startup برای Production، SQL رمزگذاری‌شده با اعتبارسنجی گواهی، origin دقیق HTTPS، JWT قوی، مسیر پایدار DPAPI و IPهای دقیق proxy را الزام می‌کند؛ middleware فقط headerهای X-Forwarded استاندارد از proxy مورد اعتماد را اعمال می‌کند و سپس HTTP مستقیم را رد می‌کند. API و Next.js هدرهای امنیتی تنظیم دارند. اسکریپت‌های backup/restore و health موجودند. اما استقرار Windows Service/IIS، proxy/TLS، secret store، پایش، backup زمان‌بندی‌شده و restore واقعی در این محیط اجرا/تأیید نشده‌اند؛ بنابراین تکمیل عملیاتی به آزمون در سرور مقصد و تصمیم سازمان دربارهٔ RPO/RTO وابسته است. .NET 9 از پشتیبانی خارج شده و باید قبل از Production به .NET 10 LTS ارتقا یابد.
+در ۲۰۲۶/۱۲/۱۷ تمرین مستقل LocalDB با مقایسهٔ مبدأ و مقصد، بررسی سلامت و رد بازنویسی پایگاه موجود موفق شد. زمان حدود ۴٫۵ ثانیه مربوط به یک رکورد ساختگی بود و معیار RTO سامانهٔ عملیاتی نیست. آزمون بسته، فایل ‎.env.local را در نمونهٔ منفی رد کرد. بستهٔ ساخته‌شده با خروجی واقعی API و Next و کد عامل‌ها ۵۲۶ فایل داشت که همهٔ هش‌ها به‌صورت مستقل تطبیق داده شدند. تست TLS واقعی، نصب سرویس، تنظیم زمان‌بندی، آزمون داده با حجم واقعی و بازیابی همراه اسرار وابسته به محیط مقصد هستند.
+
+## تهیهٔ بستهٔ انتشار
+
+روی ماشین ساخت از SDK دات‌نت ۱۰، Node 22 و npm استفاده کنید. در ۲۰۲۶/۱۲/۱۷ نسخه‌های 10.0.405 و 22.24.0 آزموده شدند. از ریشهٔ مخزن دستورها را در PowerShell اجرا کنید. در صورت شکست هر مرحله، علت را رفع و همان مرحله را تکرار کنید.
+
+```powershell
+dotnet restore EllamAPI/EllamAPI/EllamAPI.csproj
+dotnet package list --project EllamAPI/EllamAPI/EllamAPI.csproj --vulnerable --include-transitive
+Push-Location Ellam
+npm ci
+npm audit
+npm run lint -- --quiet
+npx next build --webpack
+Pop-Location
+$destination = Join-Path $env:TEMP ('EllamRelease-' + [guid]::NewGuid().ToString('N'))
+./EllamAPI/ops/New-EllamRelease.ps1 -Destination $destination
+```
+
+اسکریپت خروجی را در مسیر جدید بیرون مخزن می‌سازد. رابط، DLLها، عامل‌های پایتون و SHA256.csv ارائه می‌شوند. هش فهرست را در کانالی امن برای بررسی مقصد نگهداری کنید. بسته شامل node_modules یا مرورگر نیست. قبل از شروع سرویس، وابستگی‌های رابط را با npm ci در پوشهٔ Ellam از روی فایل قفل نصب کنید. وابستگی‌های مرورگر عامل، OCR و مدل را متناسب با قابلیت‌هایی که استفاده می‌کنید جداگانه برای حساب سرویس آماده کنید.
+
+در حالت بدون NEXT_PUBLIC_API_URL روی میزبان غیرمحلی مسیر /api باید روی همان مبدأ HTTPS به API هدایت شود. اگر از مبدأ جداگانه استفاده می‌کنید، پیش از ساخت رابط NEXT_PUBLIC_API_URL را با نشانی HTTPS بدون مسیر تنظیم کنید و سازگاری سایت با کوکی SameSite=Strict را بررسی کنید. مبدأ رابط در Frontend__Origin باید دقیق باشد. از نشانی HTTP محلی فقط برای توسعه استفاده کنید.
+
+## ورود، نشست و پایش
+
+- پیش از به‌روزرسانی سرویس، مهاجرت‌های بررسی‌شده تا 20261217200000_LoginLimits را اعمال کنید. در Production ایجاد خودکار طرح غیرفعال است. از سلامت /health/ready و نتیجهٔ آزمون مبدأ و پراکسی مطمئن شوید. دسترسی مستقیم به Kestrel را در شبکه ببندید.
+- در خارج از توسعه علاوه بر محدودیت هر فرایند، حداکثر ۱۰ تلاش ورود در ۶۰ ثانیه برای هر نشانی میان نمونه‌های دارای پایگاه و کلید مشترک اعمال می‌شود. در توسعه با Authentication__SharedLoginLimit=true فعال است. جدول LoginLimits شناسهٔ مشتق‌شده با HMAC نگهداری می‌کند و پایشگر هر دقیقه حداکثر ۱۰ هزار ردیف منقضی را پاک می‌کند. مبدأ مشترک کاربران یک شبکه ممکن است یک سهمیه داشته باشد.
+- در «تنظیمات ← کاربران ← مدیریت» مالک می‌تواند نشست‌های کاربر را لغو کند. در لغو نشست‌های خودش، نشست جاری حفظ می‌شود. قفل موقت حساب پس از تلاش‌های ناموفق نشست‌ها را لغو می‌کند.
+- در «عملیات ← پردازشگرها» یا GET /api/v1/operations/metrics با نقش مالک، مدیر یا فنی، شاخص‌های درخواست و صف را بررسی کنید. آمار HTTP از شروع همان فرایند است. صف مشترک است. آخرین فعالیت هر نوع پردازشگر از بررسی موفق صف یا تمدید مهلت گرفته می‌شود و نمایندهٔ سلامت تمام نمونه‌ها نیست.
+- ثبت رخدادها در خروجی JSON انجام می‌شود. پایشگر هر دقیقه تغییر وضعیت تأخیر بیش از پنج دقیقه، مهلت منقضی، کار نیازمند بررسی یا ناموفق نهایی، فقدان علامت فعالیت، پنج خطای سرور یا بیشتر و عدم دسترسی به صف را گزارش می‌کند. هشدارهای Infrastructure alerts را به مقصد ثبت و اعلان سازمان متصل کنید. برای شناسایی قطعی کامل سرویس، آزمون بیرونی سلامت و آمادگی لازم است. سرآیندها، متن درخواست، رمز، کلید و دادهٔ مخاطبان را در لاگ پراکسی ثبت نکنید.
+- برای تکرار آزمون محلی پس از ساخت Release از ./EllamAPI/tests/infrastructure.ps1 -LocalDB و ./EllamAPI/ops/Test-EllamRecovery.ps1 استفاده کنید.

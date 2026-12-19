@@ -5,18 +5,8 @@ namespace Infrastrcuture;
 public sealed class DashboardQuery(EllamDbContext db) : IDashboardQuery
 {
     public async Task<DashboardSummary> Get(CancellationToken ct) => new(await db.Products.CountAsync(ct), await db.Organizations.CountAsync(x => x.MergedIntoOrganizationId == null, ct), await db.Contacts.CountAsync(ct), await db.Campaigns.CountAsync(x => x.Status == CampaignStatus.Draft, ct));
-    public async Task<SalesSummary> GetSales(DateOnly? from, DateOnly? to, CancellationToken ct)
-    {
-        var opportunities = db.Opportunities.AsNoTracking(); var tasks = db.SalesTasks.AsNoTracking();
-        if (from is { } start) { var at = start.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc); opportunities = opportunities.Where(x => x.CreatedAt >= new DateTimeOffset(at)); tasks = tasks.Where(x => x.CreatedAt >= new DateTimeOffset(at)); }
-        if (to is { } end) { var until = end.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc); opportunities = opportunities.Where(x => x.CreatedAt < new DateTimeOffset(until)); tasks = tasks.Where(x => x.CreatedAt < new DateTimeOffset(until)); }
-        var stages = await opportunities.GroupBy(x => x.Stage).Select(g => new { Stage = g.Key, Count = g.Count(), ExpectedValue = g.Sum(x => x.ExpectedValue ?? 0m) }).ToListAsync(ct);
-        var taskStatuses = await tasks.GroupBy(x => x.Status).Select(g => new { Status = g.Key, Count = g.Count() }).ToListAsync(ct);
-        int Stage(OpportunityStage stage) => stages.FirstOrDefault(x => x.Stage == stage)?.Count ?? 0;
-        int TaskStatus(SalesTaskStatus status) => taskStatuses.FirstOrDefault(x => x.Status == status)?.Count ?? 0;
-        var decided = Stage(OpportunityStage.Won) + Stage(OpportunityStage.Lost);
-        return new SalesSummary(stages.Sum(x => x.Count), Stage(OpportunityStage.Identified), TaskStatus(SalesTaskStatus.Open), TaskStatus(SalesTaskStatus.Completed), Stage(OpportunityStage.Qualified), Stage(OpportunityStage.Proposal), Stage(OpportunityStage.Negotiation), Stage(OpportunityStage.Won), Stage(OpportunityStage.Lost), TaskStatus(SalesTaskStatus.InProgress), TaskStatus(SalesTaskStatus.Cancelled), stages.Sum(x => x.ExpectedValue), stages.FirstOrDefault(x => x.Stage == OpportunityStage.Won)?.ExpectedValue ?? 0m, decided, decided == 0 ? null : decimal.Round(100m * Stage(OpportunityStage.Won) / decided, 2), from, to);
-    }
+    public Task<SalesSummary> GetSales(DateOnly? from, DateOnly? to, CancellationToken ct) =>
+        new SalesReportQuery(db, new SalesReportFilter { From = from, To = to }).Summary(ct);
 
     public async Task<ChannelsSummary> GetChannels(CancellationToken ct)
     {
@@ -35,7 +25,12 @@ public sealed class DashboardQuery(EllamDbContext db) : IDashboardQuery
         var campaigns = db.Campaigns.AsNoTracking();
         if (from is { } start) campaigns = campaigns.Where(x => x.CreatedAt >= new DateTimeOffset(start.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc)));
         if (to is { } end) campaigns = campaigns.Where(x => x.CreatedAt < new DateTimeOffset(end.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc)));
-        var rows = await campaigns.GroupBy(x => x.Status).Select(g => new CampaignBudgetRow(g.Key.ToString(), g.Count(), g.Count(x => x.Budget != null), g.Count(x => x.Budget == null), g.Sum(x => x.Budget ?? 0m))).OrderBy(x => x.Status).ToListAsync(ct);
+        var totals = await campaigns.GroupBy(x => x.Status).Select(g => new {
+            Status = g.Key, Count = g.Count(), Budgeted = g.Count(x => x.Budget != null),
+            Total = g.Sum(x => x.Budget ?? 0m)
+        }).ToListAsync(ct);
+        var rows = totals.Select(x => new CampaignBudgetRow(x.Status.ToString(), x.Count,
+            x.Budgeted, x.Count - x.Budgeted, x.Total)).OrderBy(x => x.Status).ToList();
         var settings = await db.WorkspaceConfigurations.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1, ct) ?? new WorkspaceConfiguration();
         return new CostsSummary(rows.Sum(x => x.Campaigns), rows.Sum(x => x.BudgetedCampaigns), rows.Sum(x => x.UnbudgetedCampaigns), rows.Sum(x => x.PlannedBudget), settings.CurrencyCode, settings.MaxCampaignBudget, false, rows);
     }

@@ -41,6 +41,7 @@ public sealed class CrawlHandler(EllamDbContext db, IDiscoveryPreview preview, I
     public async Task<JobResult> HandleAsync(JobLease lease, CancellationToken ct)
     {
         if (!Guid.TryParse(lease.Payload, out var runId)) return new(JobFailure.Permanent, "INVALID_RUN");
+        var requiresReview = await db.Database.SqlQuery<Guid>($"SELECT RunId AS [Value] FROM DiscoveryPlans WHERE RunId={runId}").AnyAsync(ct);
         var checkpoints = 0;
         while (!ct.IsCancellationRequested)
         {
@@ -57,7 +58,7 @@ public sealed class CrawlHandler(EllamDbContext db, IDiscoveryPreview preview, I
                 var activeRun = await db.CrawlRuns.AsNoTracking().SingleAsync(x => x.Id == runId, ct);
                 var activeSource = await db.DiscoverySources.AsNoTracking().SingleOrDefaultAsync(x => x.Id == activeRun.SourceId, ct);
                 if (activeRun.Status == "Running" && activeSource is { Status: SourceReviewStatus.Approved } && activeSource.Revision == activeRun.SourceRevision && await AccessMatches(activeRun, ct))
-                    await ApplyUnambiguousListingCategories(runId, activeSource.Id, ct, 100);
+                    if (!requiresReview) await ApplyUnambiguousListingCategories(runId, activeSource.Id, ct, 100);
                 await db.SaveChangesAsync(ct); await reconciliation.CommitAsync(ct);
                 return JobResult.Yield();
             }
@@ -110,7 +111,7 @@ public sealed class CrawlHandler(EllamDbContext db, IDiscoveryPreview preview, I
                 var finalSource = await db.DiscoverySources.SingleOrDefaultAsync(x => x.Id == run.SourceId, ct);
                 if (tracked.FailedPages > 0) tracked.StopReason ??= "PAGE_COVERAGE_INCOMPLETE";
                 tracked.Status = page is null && tracked.StopReason is null && finalSource is { Status: SourceReviewStatus.Approved } && finalSource.Revision == run.SourceRevision && await AccessMatches(run, ct) ? "Completed" : "Stopped";
-                if (tracked.Status == "Completed") await ApplyUnambiguousListingCategories(runId, source!.Id, ct);
+                if (!requiresReview && tracked.Status == "Completed") await ApplyUnambiguousListingCategories(runId, source!.Id, ct);
                 tracked.CompletedAt = DateTimeOffset.UtcNow; await db.SaveChangesAsync(ct); await finish.CommitAsync(ct);
                 return JobResult.Success();
             }
@@ -164,6 +165,7 @@ public sealed class CrawlHandler(EllamDbContext db, IDiscoveryPreview preview, I
                 var status = ex.HttpStatus;
                 if (status == 401 || ex.Message.Contains("HTTP 401")) stopReason = "SOURCE_AUTH_EXPIRED";
                 else if (status == 403 || ex.Message.Contains("HTTP 403")) stopReason = "HTTP_403";
+                else if (ex.FailureCode == "SOURCE_RETRY_AFTER" && status == 503) stopReason = "HTTP_503";
                 else if (status == 429 || ex.Message.Contains("HTTP 429")) stopReason = "HTTP_429";
                 else if (credential!.Mode == "BearerToken")
                 {
@@ -245,6 +247,7 @@ public sealed class CrawlHandler(EllamDbContext db, IDiscoveryPreview preview, I
                     indexed = new IndexedSourcePage { SourceId = source.Id, Url = page.Url, UrlHash = page.UrlHash, FirstObservedAt = observedAt };
                     db.IndexedSourcePages.Add(indexed);
                 }
+                indexed.PublicObservationJson = credential!.Mode == "Public" && result.SourceUrl == page.Url ? StoredPages.Serialize(result) : null;
                 indexed.LastRunId = runId;
                 indexed.LastObservedAt = observedAt;
                 indexed.HttpStatus = result.HttpStatus;
@@ -256,14 +259,29 @@ public sealed class CrawlHandler(EllamDbContext db, IDiscoveryPreview preview, I
                 {
                     var name = result.BusinessName.Trim();
                     var businessUrl = result.BusinessIdentityUrl is not null && TryCanonical(result.BusinessIdentityUrl, source.BaseUrl, out var identityUrl) ? identityUrl : page.Url;
-                    var existingBusiness = await FindSourceOrganization(source.Id, businessUrl, ct);
-                    if (existingBusiness is not null)
+                    var existingBusiness = requiresReview ? null : await FindSourceOrganization(source.Id, businessUrl, ct);
+                    if (requiresReview)
+                    {
+                        if (DiscoveryOrganizationEnrichment.Create(name, businessUrl, source.Id, result, categoryId) is { } candidate)
+                        {
+                            var hash = Hash(businessUrl);
+                            var payload = CandidateEvidence.Serialize(candidate, result, page.Url);
+                            trackedRun.FoundBusinesses += await db.Database.ExecuteSqlInterpolatedAsync($"""
+                                INSERT INTO DiscoveryCandidates (Id,RunId,UrlHash,Payload)
+                                SELECT {candidate.Id},{runId},{hash},{payload}
+                                WHERE NOT EXISTS (SELECT 1 FROM DiscoveryCandidates WITH (UPDLOCK,HOLDLOCK)
+                                    WHERE RunId={runId} AND UrlHash={hash})
+                                """, ct);
+                        }
+                    }
+                    else if (existingBusiness is not null)
                     {
                         DiscoveryOrganizationEnrichment.FillMissing(existingBusiness, result, categoryId);
-                        existingBusiness.SourceObservedAt = DateTimeOffset.UtcNow;
+                        existingBusiness.SourceObservedAt = observedAt;
                     }
                     else if (DiscoveryOrganizationEnrichment.Create(name, businessUrl, source.Id, result, categoryId) is { } discovered)
                     {
+                        discovered.SourceObservedAt = observedAt;
                         existingBusiness = discovered;
                         db.Organizations.Add(existingBusiness);
                         trackedRun.FoundBusinesses++;
@@ -303,7 +321,7 @@ public sealed class CrawlHandler(EllamDbContext db, IDiscoveryPreview preview, I
                         var added = new CrawlPage { RunId = runId, Url = target, UrlHash = Hash(target), Depth = page.Depth + 1 };
                         db.CrawlPages.Add(added); pages.Add(added);
                     }
-                    await CaptureListingCategory(result, source, page.Url, pages, ct);
+                    if (!requiresReview) await CaptureListingCategory(result, source, page.Url, pages, ct);
                 }
                 // Structured observations are untrusted evidence, not approved CRM
                 // records. Commit them with the page checkpoint under the same lease.
@@ -457,7 +475,7 @@ public sealed class CrawlHandler(EllamDbContext db, IDiscoveryPreview preview, I
         var maxBytes = Math.Clamp(configuration?.GetValue<int?>("Crawl:SitemapMaxDocumentBytes") ?? 10_000_000, 1024, 50_000_000);
         var maxSitemaps = Math.Clamp(configuration?.GetValue<int?>("Crawl:SitemapMaxDocuments") ?? 10000, 1, 1_000_000);
         try { batch = await preview.FetchSitemapBatch(sitemap.Url, new Uri(source.BaseUrl).IdnHost, sitemap.Offset, sitemap.DocumentSha256, 200, maxBytes, ct); }
-        catch (DiscoveryPreviewException ex) { failure = ex.Message; }
+        catch (DiscoveryPreviewException ex) { failure = ex.HttpStatus is 429 or 503 ? $"SITEMAP_HTTP_{ex.HttpStatus}" : ex.Message; }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception or NotSupportedException) { failure = "SITEMAP_FETCH_UNAVAILABLE"; }
         db.ChangeTracker.Clear();
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);

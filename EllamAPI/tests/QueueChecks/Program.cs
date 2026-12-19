@@ -7,10 +7,11 @@ using Microsoft.EntityFrameworkCore.Migrations;
 using System.Diagnostics;
 using System.Text.Json;
 
-if (args.Length == 2 && args[0] == "crash-fixture")
+var sqlServer = args.Contains("--localdb") ? @"(localdb)\MSSQLLocalDB" : "localhost";
+if (args.Length >= 2 && args[0] == "crash-fixture")
 {
     var childOptions = new DbContextOptionsBuilder<EllamDbContext>()
-        .UseSqlServer($"Server=localhost;Database={args[1]};Trusted_Connection=True;TrustServerCertificate=True").Options;
+        .UseSqlServer($"Server={sqlServer};Database={args[1]};Trusted_Connection=True;TrustServerCertificate=True").Options;
     await using var childDb = new EllamDbContext(childOptions);
     var lease = await new SqlJobQueue(childDb).ClaimAsync("process-crash", TimeSpan.FromSeconds(2), true)
         ?? throw new Exception("Child could not claim crash fixture");
@@ -21,7 +22,7 @@ if (args.Length == 2 && args[0] == "crash-fixture")
 }
 
 var database = "EllamQueueTest_" + Guid.NewGuid().ToString("N");
-var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server=localhost;Database={database};Trusted_Connection=True;TrustServerCertificate=True").Options;
+var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server={sqlServer};Database={database};Trusted_Connection=True;TrustServerCertificate=True").Options;
 EllamDbContext Create() => new(options);
 static void Check(bool value, string message) { if (!value) throw new Exception(message); }
 await using var db = Create();
@@ -202,6 +203,7 @@ try
     start.ArgumentList.Add(System.Reflection.Assembly.GetExecutingAssembly().Location);
     start.ArgumentList.Add("crash-fixture");
     start.ArgumentList.Add(database);
+    if (args.Contains("--localdb")) start.ArgumentList.Add("--localdb");
     using (var child = Process.Start(start) ?? throw new Exception("Could not start crash fixture"))
     {
         try
@@ -250,15 +252,16 @@ finally { await db.Database.EnsureDeletedAsync(); }
 await using var migrationDb = Create();
 try
 {
+    // Scope the rollback to this queue migration. Subsequent price history is intentionally irreversible.
     var migrator = migrationDb.GetService<IMigrator>();
     await migrator.MigrateAsync("20261129114233_AddCampaignReviewSnapshot");
     var legacyId = Guid.NewGuid();
     await migrationDb.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO [QueuedJobs] ([Id],[Kind],[IdempotencyKey],[Payload],[Status],[Attempts],[AvailableAt],[CreatedAt],[LeaseSafeToRetry]) VALUES ({legacyId},{"bad "},{"legacy"},{"{}"},0,0,SYSDATETIMEOFFSET(),SYSDATETIMEOFFSET(),0)");
-    try { await migrator.MigrateAsync(); throw new Exception("Migration accepted invalid legacy kind"); }
+    try { await migrator.MigrateAsync("20261129124040_EnforceQueueKindIdentity"); throw new Exception("Migration accepted invalid legacy kind"); }
     catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 51000) { }
     Check((await migrationDb.QueuedJobs.AsNoTracking().SingleAsync(x => x.Id == legacyId)).Kind == "bad ", "Failed migration modified legacy data");
     await migrationDb.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM [QueuedJobs] WHERE [Id]={legacyId}");
-    await migrator.MigrateAsync();
+    await migrator.MigrateAsync("20261129124040_EnforceQueueKindIdentity");
     var queue = new SqlJobQueue(migrationDb);
     var first = await queue.EnqueueAsync("Case", "one", "{}", DateTimeOffset.UtcNow);
     var second = await queue.EnqueueAsync("case", "one", "{}", DateTimeOffset.UtcNow);

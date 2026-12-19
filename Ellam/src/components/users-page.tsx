@@ -5,7 +5,7 @@ import { Plus, X } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { Pagination } from "@/components/pagination";
 
-type User = { id: string; userName: string; roles: string[]; locked: boolean; disabled: boolean };
+type User = { id: string; userName: string; roles: string[]; locked: boolean; disabled: boolean; activeSessions: number };
 const roleLabels: Record<string, string> = { Owner: "مالک", Admin: "مدیر", Sales: "فروش", Analyst: "تحلیلگر", Auditor: "ناظر", Technical: "فنی" };
 
 function UserDialog({ roles, onClose, onCreated }: { roles: string[]; onClose: () => void; onCreated: () => void }) {
@@ -20,16 +20,16 @@ function ManageUserDialog({ user, roles, onClose, onChanged }: { user: User; rol
   const dialog = useRef<HTMLDialogElement>(null);
   const [role, setRole] = useState(user.roles[0] ?? ""); const [busy, setBusy] = useState(false); const [error, setError] = useState("");
   useEffect(() => { const node = dialog.current; node?.showModal(); return () => node?.close(); }, []);
-  async function submit(operation: "role" | "availability") {
+  async function submit(operation: "role" | "availability" | "revoke-sessions") {
     if (busy) return;
     setBusy(true); setError("");
     try {
-      const response = await apiFetch(`/api/v1/users/${user.id}/${operation}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(operation === "role" ? { role } : { disabled: !user.disabled }) });
+      const response = await apiFetch(`/api/v1/users/${user.id}/${operation}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: operation === "revoke-sessions" ? undefined : JSON.stringify(operation === "role" ? { role } : { disabled: !user.disabled }) });
       if (!response.ok) { const body = await response.json().catch(() => null); setError(typeof body?.error === "string" ? body.error : response.status === 403 ? "نقش شما مجوز این عملیات را ندارد." : "تغییر حساب انجام نشد."); return; }
       onChanged();
     } catch { setError("اتصال به سرور برقرار نشد."); } finally { setBusy(false); }
   }
-  return <dialog ref={dialog} className="record-dialog" aria-labelledby="manage-user-title" onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}><div className="dialog-header"><div><h2 id="manage-user-title">مدیریت {user.userName}</h2><p>تغییر نقش یا وضعیت، نشست‌های فعلی این کاربر را لغو می‌کند.</p></div><button type="button" className="icon-button" disabled={busy} onClick={onClose} aria-label="بستن"><X size={20}/></button></div><div className="dialog-fields"><label className="form-field">نقش<select value={role} disabled={busy} onChange={(event) => setRole(event.target.value)}><option value="">انتخاب نقش</option>{roles.map((item) => <option key={item} value={item}>{roleLabels[item] ?? item}</option>)}</select></label><button type="button" className="button button-secondary" disabled={busy || !role || (user.roles.length === 1 && role === user.roles[0])} onClick={() => void submit("role")}>ثبت نقش</button></div><div className="dialog-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>بستن</button><button type="button" className={user.disabled ? "button button-primary" : "button button-danger"} disabled={busy} onClick={() => void submit("availability")}>{user.disabled ? "فعال‌سازی حساب" : "غیرفعال‌سازی حساب"}</button></div>{error && <p className="form-error" role="alert">{error}</p>}</dialog>;
+  return <dialog ref={dialog} className="record-dialog" aria-labelledby="manage-user-title" onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}><div className="dialog-header"><div><h2 id="manage-user-title">مدیریت {user.userName}</h2><p>نشست‌های فعال کاربر {user.activeSessions.toLocaleString("fa-IR")} · تغییر نقش یا وضعیت، نشست‌ها را لغو می‌کند.</p></div><button type="button" className="icon-button" disabled={busy} onClick={onClose} aria-label="بستن"><X size={20}/></button></div><div className="dialog-fields"><button className="button button-secondary" type="button" disabled={busy || !user.activeSessions} onClick={() => { if (confirm("نشست‌های فعال این کاربر لغو شوند؟ نشست جاری شما حفظ می‌شود.")) void submit("revoke-sessions"); }}>لغو نشست‌ها</button><label className="form-field">نقش<select value={role} disabled={busy} onChange={(event) => setRole(event.target.value)}><option value="">انتخاب نقش</option>{roles.map((item) => <option key={item} value={item}>{roleLabels[item] ?? item}</option>)}</select></label><button type="button" className="button button-secondary" disabled={busy || !role || (user.roles.length === 1 && role === user.roles[0])} onClick={() => void submit("role")}>ثبت نقش</button></div><div className="dialog-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>بستن</button><button type="button" className={user.disabled ? "button button-primary" : "button button-danger"} disabled={busy} onClick={() => void submit("availability")}>{user.disabled ? "فعال‌سازی حساب" : "غیرفعال‌سازی حساب"}</button></div>{error && <p className="form-error" role="alert">{error}</p>}</dialog>;
 }
 
 export function UsersPage() {

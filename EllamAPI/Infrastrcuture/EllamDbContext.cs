@@ -51,6 +51,9 @@ public sealed class EllamDbContext(DbContextOptions<EllamDbContext> options) : I
     public DbSet<ContactPermission> ContactPermissions => Set<ContactPermission>();
     public DbSet<CustomerSegment> CustomerSegments => Set<CustomerSegment>();
     public DbSet<WorkspaceGeographyOption> WorkspaceGeographyOptions => Set<WorkspaceGeographyOption>();
+    public DbSet<ProspectRecord> ProspectRecords => Set<ProspectRecord>();
+    public DbSet<ResearchRequest> ResearchRequests => Set<ResearchRequest>();
+    public DbSet<ResearchReport> ResearchReports => Set<ResearchReport>();
     public DbSet<MarketStudy> MarketStudies => Set<MarketStudy>();
     public DbSet<AccountAuditEvent> AccountAuditEvents => Set<AccountAuditEvent>();
     public DbSet<WorkspaceConfiguration> WorkspaceConfigurations => Set<WorkspaceConfiguration>();
@@ -83,6 +86,16 @@ public sealed class EllamDbContext(DbContextOptions<EllamDbContext> options) : I
         builder.Entity<WorkspaceGeographyOption>().Property(x => x.Province).HasMaxLength(100).IsRequired();
         builder.Entity<WorkspaceGeographyOption>().Property(x => x.City).HasMaxLength(100).IsRequired();
         builder.Entity<WorkspaceGeographyOption>().HasIndex(x => new { x.Province, x.City }).IsUnique();
+        builder.Entity<ProspectRecord>().Property(x => x.Name).HasMaxLength(150);
+        builder.Entity<ProspectRecord>().HasIndex(x => new { x.Archived, x.CreatedAt });
+        builder.Entity<ProspectRecord>().HasIndex(x => x.CampaignId).IsUnique().HasFilter("[CampaignId] IS NOT NULL");
+        builder.Entity<ProspectRecord>().HasOne<Campaign>().WithMany().HasForeignKey(x => x.CampaignId).OnDelete(DeleteBehavior.SetNull);
+        builder.Entity<ResearchReport>().HasIndex(x => new { x.StudyId, x.CreatedAt });
+        builder.Entity<ResearchReport>().HasOne<MarketStudy>().WithMany().HasForeignKey(x => x.StudyId);
+        builder.Entity<ResearchRequest>().HasIndex(x => new { x.StudyId, x.SourceId, x.Revision }).IsUnique().HasFilter("[RunId] IS NULL");
+        builder.Entity<ResearchRequest>().HasOne<MarketStudy>().WithMany().HasForeignKey(x => x.StudyId);
+        builder.Entity<ResearchRequest>().HasOne<DiscoverySource>().WithMany().HasForeignKey(x => x.SourceId).OnDelete(DeleteBehavior.Restrict);
+        builder.Entity<ResearchRequest>().HasOne<CrawlRun>().WithMany().HasForeignKey(x => x.RunId).OnDelete(DeleteBehavior.Restrict);
         builder.Entity<MarketStudy>().Property(x => x.Title).HasMaxLength(200).IsRequired();
         builder.Entity<MarketStudy>().Property(x => x.Question).HasMaxLength(1000).IsRequired();
         builder.Entity<MarketStudy>().Property(x => x.Findings).HasMaxLength(10000).IsRequired();
@@ -186,7 +199,7 @@ public sealed class EllamDbContext(DbContextOptions<EllamDbContext> options) : I
         builder.Entity<CampaignRecipient>().Property(x => x.Status).HasMaxLength(30).IsRequired();
         builder.Entity<CampaignRecipient>().Property(x => x.ProviderReference).HasMaxLength(200);
         builder.Entity<CampaignRecipient>().Property(x => x.ErrorCode).HasMaxLength(100);
-        builder.Entity<CampaignRecipient>().HasIndex(x => new { x.CampaignId, x.ContactId }).IsUnique();
+        builder.Entity<CampaignRecipient>().HasIndex(x => new { x.CampaignId, x.CampaignRevision, x.ContactId }).IsUnique();
         builder.Entity<CampaignRecipient>().HasIndex(x => x.IdempotencyKey).IsUnique();
         builder.Entity<CampaignRecipient>().HasOne<Campaign>().WithMany().HasForeignKey(x => x.CampaignId).OnDelete(DeleteBehavior.Restrict);
         builder.Entity<CampaignRecipient>().HasOne<Contact>().WithMany().HasForeignKey(x => x.ContactId).OnDelete(DeleteBehavior.Restrict);
@@ -223,7 +236,7 @@ public sealed class EllamDbContext(DbContextOptions<EllamDbContext> options) : I
         builder.Entity<CommunicationMessage>().Property(x => x.Revision).IsConcurrencyToken();
         builder.Entity<CommunicationMessage>().HasIndex(x => new { x.ChannelId, x.ExternalId }).IsUnique().HasFilter("[ExternalId] IS NOT NULL");
         builder.Entity<CommunicationMessage>().HasIndex(x => new { x.Direction, x.Status, x.CreatedAt });
-        builder.Entity<CommunicationMessage>().ToTable(t => t.HasCheckConstraint("CK_CommunicationMessage_State", "[Direction] IN ('Inbound','Outbound') AND [Status] IN ('Unread','Read','Draft','Sent','Failed','Closed','Sending')"));
+        builder.Entity<CommunicationMessage>().ToTable(t => t.HasCheckConstraint("CK_CommunicationMessage_State", "[Direction] IN ('Inbound','Outbound') AND [Status] IN ('Unread','Read','Draft','Sent','Failed','Closed','Sending','Unconfirmed','Delivered','Undeliverable')"));
         builder.Entity<CommunicationMessage>().HasOne<CommunicationChannel>().WithMany().HasForeignKey(x => x.ChannelId).OnDelete(DeleteBehavior.Restrict);
         builder.Entity<CommunicationMessage>().HasOne<Contact>().WithMany().HasForeignKey(x => x.ContactId).OnDelete(DeleteBehavior.SetNull);
         builder.Entity<CommunicationReceipt>().Property(x => x.Kind).HasMaxLength(24).IsRequired();

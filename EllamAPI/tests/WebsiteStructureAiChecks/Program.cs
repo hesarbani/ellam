@@ -79,7 +79,7 @@ foreach (var value in new object[] { new { fields = new[] { new { name = "name",
 {
     try { WebsiteStructureAiAnalyzer.ParseResponse(System.Text.Encoding.UTF8.GetBytes(Wrap(value)), url, sample, "Ollama"); throw new Exception("Invalid proposal accepted."); } catch (BusinessPageAiException) { }
 }
-var settings = new AiConnectionSettings("OpenAI", "mock", "sensitive-key", null);
+var settings = new AiConnectionSettings("Ollama", "mock", null, "http://127.0.0.1:11434");
 foreach (var (handler, expected) in new (HttpMessageHandler, string)[]
 {
     (new DiagnosticHandler(HttpStatusCode.Unauthorized, "secret response"), "STRUCTURE_AI_HTTP_401"),
@@ -95,7 +95,11 @@ foreach (var (handler, expected) in new (HttpMessageHandler, string)[]
     (new DiagnosticHandler(new TaskCanceledException("secret timeout detail")), "STRUCTURE_AI_TIMEOUT")
 })
 {
-    try { await new WebsiteStructureAiAnalyzer(handler).AnalyzeAsync(url, sample, settings, true, default); throw new Exception("Expected diagnostic failure."); }
+    try {
+        if (expected.StartsWith("STRUCTURE_AI_INCOMPLETE_", StringComparison.Ordinal))
+            WebsiteStructureAiAnalyzer.ParseResponse(System.Text.Encoding.UTF8.GetBytes(((DiagnosticHandler)handler).Payload), url, sample, "OpenAI");
+        else await new WebsiteStructureAiAnalyzer(handler).AnalyzeAsync(url, sample, settings, false, default);
+        throw new Exception("Expected diagnostic failure."); }
     catch (SiteStructureAiException ex) { if (ex.Code != expected || ex.Message != expected || ex.ToString().Contains("secret", StringComparison.OrdinalIgnoreCase)) throw new Exception("Unsafe or incorrect diagnostic code."); }
 }
 var listingSamples = JsonSerializer.Serialize(new[] { new WebsiteStructureSample("https://example.test/list/1", "<a class=\"card\">", "") });
@@ -144,6 +148,22 @@ var categoryObservations = Enumerable.Range(1, 3).Select(i => new PreviewObserva
 if (!SiteStructureValidation.EvaluateLinks(categoryProfile, source, categoryObservations).Validated) throw new Exception("Independent category evidence rejected.");
 if (SiteStructureValidation.EvaluateLinks(categoryProfile, source, categoryObservations.Select(x => x with { CategoryPaths = [] }).ToArray()).Code != "PAGE_TYPE_UNVERIFIABLE") throw new Exception("Unverified category accepted.");
 if (SiteStructureValidation.EvaluateLinks(categoryProfile, source, categoryObservations.Select(x => x with { CategoryListingLinks = [new PreviewCategoryListingLink("https://example.test/business/1")] }).ToArray()).Code != "PAGE_TYPE_MISMATCH") throw new Exception("Listing page accepted as category.");
+foreach (var (errorBody, code) in new[] {
+    ("[]", "STRUCTURE_AI_HTTP_400"),
+    ("{\"error\":\"sensitive\"}", "STRUCTURE_AI_HTTP_400"),
+    ("{\"error\":{\"code\":\"PRIVATE_TOKEN\"}}", "STRUCTURE_AI_HTTP_400"),
+    ("{\"error\":{\"code\":\"context_length_exceeded\"}}", "STRUCTURE_AI_CONTEXT_LIMIT"),
+    ("{\"error\":{\"code\":\"model_not_found\"}}", "STRUCTURE_AI_MODEL_NOT_FOUND")
+})
+{
+    var local = new WebsiteStructureAiAnalyzer(new DiagnosticHandler(HttpStatusCode.BadRequest, errorBody));
+    try { await local.AnalyzeAsync(url, sample, new("OpenAICompatible","fixture",null,"http://127.0.0.1:8080/v1"),false,default); throw new Exception("Bad request accepted"); }
+    catch (SiteStructureAiException ex) when (ex.Code == code && !ex.Retryable) { }
+}
+if (!new SiteStructureAiException("STRUCTURE_AI_HTTP_429").Retryable ||
+    new SiteStructureAiException("STRUCTURE_AI_HTTP_429", true).Retryable ||
+    new SiteStructureAiException("STRUCTURE_AI_INCOMPLETE_LENGTH").Retryable)
+    throw new Exception("Unexpected retry policy.");
 Console.WriteLine("Website structure AI checks passed.");
 sealed class FakeHandler(string response) : HttpMessageHandler
 {
@@ -156,6 +176,7 @@ sealed class DiagnosticHandler : HttpMessageHandler
 {
     private readonly HttpStatusCode status;
     private readonly string body = "";
+    public string Payload => body;
     private readonly Exception? error;
     public DiagnosticHandler(HttpStatusCode status, string body) { this.status = status; this.body = body; }
     public DiagnosticHandler(Exception error) { this.error = error; }

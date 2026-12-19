@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 
-type KnowledgeField = { key: string; label: string; question: string; value: string | null; source: string | null; status: string; revision: number };
+type KnowledgeField = { key: string; label: string; question: string; value: string | null; source: string | null; sourceDetail: string | null; status: string; revision: number };
 type Knowledge = { productId: string; fields: KnowledgeField[] };
 const statuses: Record<string, string> = { Missing: "نامشخص", Suggested: "پیشنهاد در انتظار بررسی", Confirmed: "تأییدشده" };
 const sources: Record<string, string> = { User: "کاربر", AI: "هوش مصنوعی" };
@@ -22,9 +22,38 @@ export function ProductKnowledgeDialog({ productId, productName, onClose }: { pr
   const [saving, setSaving] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [guided, setGuided] = useState(false);
   const [allowAnalysis, setAllowAnalysis] = useState(false);
   const [questionMode, setQuestionMode] = useState<"default" | "ai">("default");
   const shownFields = fields.filter((field) => questionMode === "ai" ? field.key.startsWith("ai_") : !field.key.startsWith("ai_"));
+  const [removed, setRemoved] = useState<KnowledgeField[]>([]);
+  const reconcile = useCallback((data: Knowledge) => {
+    const previous = fieldsRef.current;
+    const revisions = { ...draftRevisions.current };
+    const conflicts: Record<string, boolean> = {};
+    for (const field of data.fields) {
+      if (field.key in revisions && revisions[field.key] !== field.revision) conflicts[field.key] = true;
+    }
+    const missing = previous.filter(f => f.key in revisions && !data.fields.some(x => x.key === f.key));
+    setRemoved(current => [...current, ...missing].filter(f => !data.fields.some(x => x.key === f.key)));
+    setAnswers(current => ({
+      ...current,
+      ...Object.fromEntries(data.fields.map(field => [field.key,
+        field.key in revisions ? current[field.key] ?? "" : field.value ?? ""])),
+    }));
+    setConflicts(conflicts);
+    setFields(data.fields);
+  }, []);
+  const dirty = removed.length > 0 || fields.some(f => (answers[f.key] ?? "").trim() !== (f.value ?? ""));
+  function close() {
+    if (!saving && (!dirty || window.confirm("پاسخ‌های ثبت‌نشده از دست می‌روند. پنجره بسته شود؟"))) onClose();
+  }
+  useEffect(() => {
+    if (!dirty) return;
+    function warn(event: BeforeUnloadEvent) { event.preventDefault(); event.returnValue = true; }
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true); setError("");
     try {
@@ -32,15 +61,10 @@ export function ProductKnowledgeDialog({ productId, productName, onClose }: { pr
       if (!response.ok) throw new Error();
       const data: Knowledge = await response.json();
       if (signal?.aborted) return;
-      setFields(data.fields);
-      setAnswers((current) => Object.fromEntries(data.fields.map((field) => {
-        const previous = fieldsRef.current.find((item) => item.key === field.key);
-        const draft = current[field.key];
-        return [field.key, previous && draft !== undefined && draft.trim() !== (previous.value ?? "") ? draft : field.value ?? ""];
-      })));
-    } catch { if (!signal?.aborted) { setFields([]); setError("دریافت اطلاعات محصول ممکن نشد؛ نشست و دسترسی خود را بررسی کنید."); } }
+      reconcile(data);
+    } catch { if (!signal?.aborted) { setError("دریافت اطلاعات محصول ممکن نشد؛ نشست و دسترسی خود را بررسی کنید."); } }
     finally { if (!signal?.aborted) setLoading(false); }
-  }, [productId]);
+  }, [productId, reconcile]);
   useEffect(() => { fieldsRef.current = fields; }, [fields]);
   useEffect(() => { const node = dialog.current; node?.showModal(); return () => node?.close(); }, []);
   useEffect(() => {
@@ -93,15 +117,10 @@ export function ProductKnowledgeDialog({ productId, productName, onClose }: { pr
     if (saving || !allowAnalysis) return;
     setSaving("questions"); setError(""); setMessage("");
     try {
-      const response = await apiFetch(`/api/v1/products/${productId}/knowledge/questions/generate`, { method: "POST" });
-      if (!response.ok) { setError(response.status === 409 ? "اطلاعات محصول تغییر کرده یا محدودیت تعداد سؤال تکمیل شده است." : response.status === 504 ? "مدل در زمان مجاز پاسخ نداد. مدل کوچک‌تر را انتخاب کنید یا توان سخت‌افزار را بررسی کنید." : "تولید سؤال انجام نشد؛ اتصال و مدل هوش مصنوعی را بررسی کنید."); return; }
+      const response = await apiFetch(`/api/v1/products/${productId}/knowledge/questions/generate${guided ? "?guided=true" : ""}`, { method: "POST" });
+      if (!response.ok) { setError(response.status === 422 ? "مدل سؤال جدید و قابل بررسی درباره محصول ارائه نکرد." : response.status === 409 ? "اطلاعات محصول تغییر کرده یا محدودیت تعداد سؤال تکمیل شده است." : response.status === 504 ? "مدل در زمان مجاز پاسخ نداد. مدل کوچک‌تر را انتخاب کنید یا توان سخت‌افزار را بررسی کنید." : "تولید سؤال انجام نشد؛ اتصال و مدل هوش مصنوعی را بررسی کنید."); return; }
       const data: Knowledge = await response.json();
-      setFields(data.fields);
-      setAnswers((current) => Object.fromEntries(data.fields.map((field) => {
-        const previous = fields.find((item) => item.key === field.key);
-        const draft = current[field.key];
-        return [field.key, previous && draft !== undefined && draft.trim() !== (previous.value ?? "") ? draft : field.value ?? ""];
-      })));
+      reconcile(data);
       setQuestionMode("ai"); setMessage("سؤال‌های پیشنهادی ایجاد شدند؛ پیش از پاسخ بررسی‌شان کنید."); setAllowAnalysis(false);
     } catch { setError("ارتباط با سرور برقرار نشد."); } finally { setSaving(null); }
   }
@@ -111,16 +130,11 @@ export function ProductKnowledgeDialog({ productId, productName, onClose }: { pr
     try {
       const response = await apiFetch(`/api/v1/products/${productId}/knowledge/analyze`, { method: "POST" });
       if (!response.ok) {
-        setError(response.status === 409 ? "اطلاعات محصول هم‌زمان تغییر کرد؛ دوباره دریافت و بررسی کنید." : response.status === 403 ? "نقش شما مجوز تحلیل را ندارد." : response.status === 503 ? "تحلیل در دسترس نیست؛ تنظیمات و دسترسی سرویس هوش مصنوعی را بررسی کنید." : "تحلیل انجام نشد؛ نشست و اتصال را بررسی کنید.");
+        setError(response.status === 504 ? "مدل در زمان مجاز پاسخ نداد." : response.status === 409 ? "اطلاعات محصول هم‌زمان تغییر کرد؛ دوباره دریافت و بررسی کنید." : response.status === 403 ? "نقش شما مجوز تحلیل را ندارد." : response.status === 503 ? "تحلیل در دسترس نیست؛ تنظیمات و دسترسی سرویس هوش مصنوعی را بررسی کنید." : "تحلیل انجام نشد؛ نشست و اتصال را بررسی کنید.");
         return;
       }
       const data: Knowledge = await response.json();
-      setFields(data.fields);
-      setAnswers((current) => Object.fromEntries(data.fields.map((field) => {
-        const previous = fields.find((item) => item.key === field.key);
-        const draft = current[field.key];
-        return [field.key, previous && draft !== undefined && draft.trim() !== (previous.value ?? "") ? draft : field.value ?? ""];
-      })));
+      reconcile(data);
       setMessage("تحلیل انجام شد؛ پیشنهادها را پیش از استفاده بررسی و تأیید کنید.");
       setAllowAnalysis(false);
     } catch { setError("ارتباط با سرور برقرار نشد."); } finally { setSaving(null); }
@@ -146,21 +160,26 @@ export function ProductKnowledgeDialog({ productId, productName, onClose }: { pr
     const input = document.getElementById(`knowledge-${first.key}`);
     if (input instanceof HTMLInputElement && dialog.current?.contains(input)) { input.focus({ preventScroll: true }); input.scrollIntoView({ behavior: "smooth", block: "nearest" }); }
   }
-  return <dialog ref={dialog} className="record-dialog" aria-labelledby="knowledge-title" onCancel={(event) => { event.preventDefault(); if (!saving) onClose(); }}>
-    <div className="dialog-header"><div><h2 id="knowledge-title">دانش محصول: {productName}</h2><p>به سؤال‌های مربوط به محصول پاسخ دهید. پیشنهادهای سیستم تا زمان تأیید شما قطعی نیستند.</p></div><button type="button" className="icon-button" onClick={onClose} disabled={!!saving} aria-label="بستن"><X size={20}/></button></div>
+  return <dialog ref={dialog} className="record-dialog" aria-labelledby="knowledge-title" onCancel={(event) => { event.preventDefault(); close(); }}>
+    <div className="dialog-header"><div><h2 id="knowledge-title">دانش محصول: {productName}</h2><p>به سؤال‌های مربوط به محصول پاسخ دهید. پیشنهادهای سیستم تا زمان تأیید شما قطعی نیستند.</p></div><button type="button" className="icon-button" onClick={close} disabled={!!saving} aria-label="بستن"><X size={20}/></button></div>
     <div style={{ padding: "16px 24px" }}><label className="form-field">روش سؤال‌ها<select value={questionMode} disabled={!!saving} onChange={(event) => setQuestionMode(event.target.value as "default" | "ai")}><option value="default">سؤال‌های پیش‌فرض</option><option value="ai">سؤال‌های هوش مصنوعی</option></select></label><button type="button" className="button button-secondary knowledge-action knowledge-restart" disabled={loading || !!saving || !shownFields.length} onClick={startFromFirstQuestion}>شروع از سؤال اول</button></div>
-    {canEdit && <div style={{ padding: "0 24px 16px" }}><p>برای تولید سؤال، نام و توضیحات محصول و حداکثر ۲۰ پاسخ تأییدشده به سرویس انتخابی ارسال می‌شوند. برای تحلیل پاسخ، نام و توضیحات ارسال می‌شوند. سرویس ابری ممکن است هزینه داشته باشد؛ سرویس شبکه محلی نیز این اطلاعات را دریافت می‌کند.</p><label><input type="checkbox" checked={allowAnalysis} disabled={!!saving} onChange={(event) => setAllowAnalysis(event.target.checked)}/> ارسال اطلاعات به سرویس انتخابی و هزینه احتمالی را می‌پذیرم.</label> <button type="button" className="button button-generate" disabled={!allowAnalysis || !!saving || loading} onClick={() => void generateQuestions()}>{saving === "questions" ? "در حال تولید سؤال..." : "تولید سؤال با هوش مصنوعی"}</button> <button type="button" className="button button-secondary" disabled={!allowAnalysis || !!saving || loading} onClick={() => void analyze()}>{saving === "analysis" ? "در حال تحلیل..." : "تحلیل توضیحات محصول"}</button></div>}
-    {error && <p className="form-error" role="alert">{error} <button type="button" className="button button-secondary" disabled={!!saving} onClick={() => void load()}>دریافت مجدد</button></p>}
+    {canEdit && <div style={{ padding: "0 24px 16px" }}><p>برای تولید سؤال، نام و توضیحات محصول و حداکثر ۲۰ پاسخ تأییدشده به سرویس انتخابی ارسال می‌شوند. برای تحلیل پاسخ، نام و توضیحات ارسال می‌شوند. سرویس ابری ممکن است هزینه داشته باشد؛ سرویس شبکه محلی نیز این اطلاعات را دریافت می‌کند.</p><label className="mb-2 block"><input type="checkbox" disabled={!!saving} checked={guided} onChange={event=>setGuided(event.target.checked)}/> انتخاب سؤال از فهرست تخصصی نوع محصول با کمک مدل (پیشنهادی برای مدل کوچک)</label><label><input type="checkbox" checked={allowAnalysis} disabled={!!saving} onChange={(event) => setAllowAnalysis(event.target.checked)}/> ارسال اطلاعات به سرویس انتخابی و هزینه احتمالی را می‌پذیرم.</label> <button type="button" className="button button-generate" disabled={!allowAnalysis || !!saving || loading} onClick={() => void generateQuestions()}>{saving === "questions" ? "در حال تولید سؤال..." : "تولید سؤال با هوش مصنوعی"}</button> <button type="button" className="button button-secondary" disabled={!allowAnalysis || !!saving || loading} onClick={() => void analyze()}>{saving === "analysis" ? "در حال تحلیل..." : "تحلیل توضیحات محصول"}</button></div>}
+    {removed.map(field => <div key={field.key} className="notice" role="alert">
+      <p>این سؤال حذف شده است. متن پیش‌نویس خود را پیش از بستن کپی کنید.</p>
+      <label className="form-field">{field.question}<textarea readOnly value={answers[field.key] ?? ""}/></label>
+    </div>)}
+    {error && <p className="form-error" role="alert">{error} <button type="button" className="button button-secondary" disabled={!!saving || loading} onClick={() => void load()}>دریافت مجدد</button></p>}
     {message && <p className="form-error" role="status">{message}</p>}
     {loading ? <div className="empty-state">در حال دریافت اطلاعات...</div> : !error && shownFields.length === 0 ? <div className="empty-state">{questionMode === "ai" ? "هنوز سؤال هوش مصنوعی تولید نشده است." : "سؤالی برای این محصول موجود نیست."}</div> : <div className="dialog-fields" style={{ gridTemplateColumns: "1fr" }}>{shownFields.map((field) => <form key={field.key} className="form-field" onSubmit={(event) => { event.preventDefault(); void save(field); }}>
       <label htmlFor={`knowledge-${field.key}`}><strong>{field.label}</strong> — {field.question}</label>
       <small>وضعیت: {statuses[field.status] ?? field.status} · منبع: {field.source ? sources[field.source] ?? field.source : "نامشخص"}</small>
+      {field.source === "AI" && field.sourceDetail && <small>شاهد از مشخصات محصول · {field.sourceDetail}</small>}
       <input id={`knowledge-${field.key}`} value={answers[field.key] ?? ""} onChange={(event) => { const value = event.target.value; if (!conflicts[field.key] && value.trim() === (field.value ?? "")) delete draftRevisions.current[field.key]; else if (!(field.key in draftRevisions.current)) draftRevisions.current[field.key] = field.revision; setAnswers((current) => ({ ...current, [field.key]: value })); }} disabled={!canEdit || !!saving} maxLength={4000} />
       {conflicts[field.key] && <div role="alert"><p>پاسخ فعلی سرور: {field.value || "ثبت نشده"}</p><button type="button" className="button button-secondary" disabled={!!saving} onClick={() => { draftRevisions.current[field.key] = field.revision; setConflicts((current) => { const next = { ...current }; delete next[field.key]; return next; }); setError(""); }}>حفظ پیش‌نویس و ویرایش بر اساس نسخه فعلی</button> <button type="button" className="button button-secondary" disabled={!!saving} onClick={() => { delete draftRevisions.current[field.key]; setAnswers((current) => ({ ...current, [field.key]: field.value ?? "" })); setConflicts((current) => { const next = { ...current }; delete next[field.key]; return next; }); setError(""); }}>استفاده از پاسخ سرور</button></div>}
       {field.status === "Confirmed" && (answers[field.key] ?? "").trim() !== (field.value ?? "") && <small>تغییرات هنوز ثبت و تأیید نشده‌اند.</small>}
       {canEdit && <div className="knowledge-actions"><button type="submit" className={`button knowledge-action ${field.status === "Confirmed" && (answers[field.key] ?? "").trim() === (field.value ?? "") ? "button-confirmed" : "button-secondary"}`} disabled={!!saving || !!conflicts[field.key]}>{saving === field.key ? "در حال ثبت..." : field.status === "Confirmed" ? "ویرایش و تأیید پاسخ" : "ثبت و تأیید پاسخ"}</button>
-      {field.key.startsWith("ai_") && <button type="button" className="button button-danger knowledge-action" disabled={!!saving} onClick={() => void deleteQuestion(field)}>حذف سؤال</button>}</div>}
+      {field.key.startsWith("ai_") && <button type="button" className="button button-danger knowledge-action" disabled={!!saving || !!conflicts[field.key]} onClick={() => void deleteQuestion(field)}>حذف سؤال</button>}</div>}
     </form>)}</div>}
-    <div className="dialog-actions"><button type="button" className="button button-secondary" disabled={!!saving} onClick={onClose}>بستن</button></div>
+    <div className="dialog-actions"><button type="button" className="button button-secondary" disabled={!!saving} onClick={close}>بستن</button></div>
   </dialog>;
 }

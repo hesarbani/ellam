@@ -11,9 +11,10 @@ using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 
+var sqlServer = args.Contains("--localdb") ? @"(localdb)\MSSQLLocalDB" : "localhost";
 var database = "EllamSourceAiTest_" + Guid.NewGuid().ToString("N");
 var settingsDir = Path.Combine(Path.GetTempPath(), database);
-var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server=localhost;Database={database};Trusted_Connection=True;TrustServerCertificate=True").Options;
+var options = new DbContextOptionsBuilder<EllamDbContext>().UseSqlServer($"Server={sqlServer};Database={database};Trusted_Connection=True;TrustServerCertificate=True").Options;
 await using var db = new EllamDbContext(options);
 try
 {
@@ -23,7 +24,7 @@ try
     var settings = new AiSettingsStore(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["AiSettings:Directory"] = settingsDir }).Build());
     var preview = new FakePreview();
     var url = "https://example.com/business";
-    await settings.SaveAsync(new AiSettingsInput("OpenAI", "fixture", "fixture-key", null, null), default);
+    try { await settings.SaveAsync(new AiSettingsInput("OpenAI", "fixture", "fixture-key", null, null), default); throw new Exception("Cloud model accepted"); } catch (ArgumentException) { }
     var noConsent = await SourcePageAiEndpoint.Handle(source.Id, new(url), db, preview, settings, default);
     if (noConsent is not IStatusCodeHttpResult { StatusCode: 409 } || preview.Calls != 0) throw new Exception("External consent must precede page fetch.");
     var outside = await SourcePageAiEndpoint.Handle(source.Id, new("https://other.example/"), db, preview, settings, default);
@@ -53,8 +54,13 @@ finally
     if (Directory.Exists(settingsDir)) Directory.Delete(settingsDir, true);
 }
 
-sealed class FakePreview : IDiscoveryPreview
+sealed class FakePreview : IDiscoveryPreview, IStoredPages
 {
+    public async Task<StoredPage> Read(Guid sourceId, string url, CancellationToken ct)
+    {
+        Calls++; if (OnFetch is not null) await OnFetch();
+        return new(new PreviewObservation(url, "نشانی: تهران", [], null, "unknown", "requires_policy_check"), DateTimeOffset.UtcNow);
+    }
     public int Calls { get; private set; }
     public Func<Task>? OnFetch { get; set; }
     public Task<PreviewObservation> Fetch(string url, string host, CancellationToken ct) => throw new NotSupportedException();

@@ -25,6 +25,14 @@ class SharedBrowserBudget:
         self.clock = clock
 
     def reserve(self) -> tuple[bool, str | None]:
+        return self._update(0)
+
+    def defer(self, seconds: int) -> bool:
+        if type(seconds) is not int or not 1 <= seconds <= 31_536_000:
+            return False
+        return self._update(seconds)[0]
+
+    def _update(self, seconds: int) -> tuple[bool, str | None]:
         """Reserve one request before network I/O; any storage error denies it."""
         try:
             # The caller supplies an already-private directory. Refuse an
@@ -50,6 +58,14 @@ class SharedBrowserBudget:
                     conn.rollback()
                     return False, 'BUDGET_CLOCK_ROLLBACK'
                 conn.execute('INSERT INTO budget_clock(id,last) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last=excluded.last', (now,))
+                conn.execute('CREATE TABLE IF NOT EXISTS budget_retry (id INTEGER PRIMARY KEY CHECK(id=1), deadline REAL NOT NULL)')
+                if seconds:
+                    conn.execute('INSERT INTO budget_retry VALUES(1,?) ON CONFLICT(id) DO UPDATE SET deadline=max(deadline,excluded.deadline)', (now + seconds,))
+                    conn.commit()
+                    return True, None
+                if conn.execute('SELECT 1 FROM budget_retry WHERE deadline > ?', (now,)).fetchone():
+                    conn.commit()
+                    return False, 'RATE_LIMITED'
                 conn.execute('DELETE FROM budget_requests WHERE at <= ?', (now - 86400,))
                 minute, day = conn.execute('SELECT COALESCE(SUM(CASE WHEN at > ? THEN 1 ELSE 0 END),0), COUNT(*) FROM budget_requests', (now - 60,)).fetchone()
                 if minute >= self.per_minute or day >= self.per_day:

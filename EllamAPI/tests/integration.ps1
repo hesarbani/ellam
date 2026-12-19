@@ -1,3 +1,5 @@
+param([switch]$LocalDB)
+$server = if ($LocalDB) { '(localdb)\MSSQLLocalDB' } else { 'localhost' }
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $api = Join-Path $root 'EllamAPI'
@@ -8,7 +10,7 @@ $process = $null
 $savedEnv = @{}
 foreach ($name in @('ConnectionStrings__Ellam','Jwt__Key','ASPNETCORE_ENVIRONMENT','Bootstrap__Username','Bootstrap__Password','Logging__LogLevel__Default')) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
-    $env:ConnectionStrings__Ellam = "Server=localhost;Database=$testDb;Trusted_Connection=True;TrustServerCertificate=True"
+    $env:ConnectionStrings__Ellam = "Server=$server;Database=$testDb;Trusted_Connection=True;TrustServerCertificate=True"
     $env:Jwt__Key = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
     $env:ASPNETCORE_ENVIRONMENT = 'Development'
     $env:Bootstrap__Username = 'integration-owner'
@@ -16,20 +18,25 @@ try {
     $env:Logging__LogLevel__Default = 'Warning'
     Push-Location $api
     try {
-        & dotnet run --no-build --no-launch-profile -- --initialize *> $null
+        $framework = ([xml](Get-Content -LiteralPath 'EllamAPI.csproj' -Raw)).Project.PropertyGroup.TargetFramework
+        if ($framework -notmatch '^net[0-9]+[.][0-9]+$') { throw 'Expected a single API target framework.' }
+        $appDll = "bin\Debug\$framework\EllamAPI.dll"
+        & dotnet $appDll --initialize *> $null
         if ($LASTEXITCODE -ne 0) { throw 'Test database initialization failed.' }
-        $process = Start-Process -FilePath 'dotnet' -ArgumentList @('bin\Debug\net9.0\EllamAPI.dll','--urls','http://127.0.0.1:5109') -WorkingDirectory $api -PassThru -WindowStyle Hidden -RedirectStandardOutput $logPath -RedirectStandardError $errPath
+        $process = Start-Process -FilePath 'dotnet' -ArgumentList @($appDll,'--urls','http://127.0.0.1:5109') -WorkingDirectory $api -PassThru -WindowStyle Hidden -RedirectStandardOutput $logPath -RedirectStandardError $errPath
         $ready = $false
         for ($attempt = 0; $attempt -lt 40; $attempt++) { try { $health = Invoke-WebRequest 'http://127.0.0.1:5109/health' -UseBasicParsing -TimeoutSec 2; if ($health.StatusCode -eq 200) { $ready = $true; break } } catch { Start-Sleep -Milliseconds 250 } }
         if (!$ready) { throw 'Test API did not become ready.' }
         $readiness = Invoke-RestMethod 'http://127.0.0.1:5109/health/ready'
         if ($readiness.status -ne 'ready') { throw 'Readiness did not confirm the migrated database.' }
+        $migrationVersion = $null
         $migrationConnection = [System.Data.SqlClient.SqlConnection]::new($env:ConnectionStrings__Ellam)
         try {
             $migrationConnection.Open()
             $cmd = $migrationConnection.CreateCommand()
-            $cmd.CommandText = "DELETE FROM [__EFMigrationsHistory] WHERE [MigrationId] = '20261128155444_AddOpportunities'"
-            if ($cmd.ExecuteNonQuery() -ne 1) { throw 'Could not simulate a pending migration.' }
+            $cmd.CommandText = "DELETE FROM [__EFMigrationsHistory] OUTPUT DELETED.[ProductVersion] WHERE [MigrationId] = '20261128155444_AddOpportunities'"
+            $migrationVersion = $cmd.ExecuteScalar()
+            if (!$migrationVersion) { throw 'Could not simulate a pending migration.' }
             $notReady = $false
             try { $null = Invoke-WebRequest 'http://127.0.0.1:5109/health/ready' -UseBasicParsing } catch { if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 503) { $notReady = $true } }
             if (!$notReady) { throw 'Readiness accepted a pending migration.' }
@@ -41,8 +48,9 @@ try {
             $cmd.CommandText = "INSERT INTO [QueuedJobs] ([Id],[Kind],[IdempotencyKey],[Payload],[Status],[Attempts],[AvailableAt],[CreatedAt],[LastErrorCode]) VALUES (NEWID(),N'broken',N'failure-a',N'{}',0,1,SYSDATETIMEOFFSET(),SYSDATETIMEOFFSET(),N'failure'), (NEWID(),N'broken',N'failure-b',N'{}',3,1,SYSDATETIMEOFFSET(),SYSDATETIMEOFFSET(),NULL), (NEWID(),N'broken',N'failure-c',N'{}',4,1,SYSDATETIMEOFFSET(),SYSDATETIMEOFFSET(),NULL)"
             [void]$cmd.ExecuteNonQuery()
         } finally {
-            if ($migrationConnection.State -eq 'Open') {
-                $cmd.CommandText = "IF NOT EXISTS (SELECT 1 FROM [__EFMigrationsHistory] WHERE [MigrationId] = '20261128155444_AddOpportunities') INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES ('20261128155444_AddOpportunities', '9.0.11')"
+            if ($migrationConnection.State -eq 'Open' -and $migrationVersion) {
+                [void]$cmd.Parameters.AddWithValue('@version', $migrationVersion)
+                $cmd.CommandText = "IF NOT EXISTS (SELECT 1 FROM [__EFMigrationsHistory] WHERE [MigrationId] = '20261128155444_AddOpportunities') INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES ('20261128155444_AddOpportunities', @version)"
                 [void]$cmd.ExecuteNonQuery()
             }
             $migrationConnection.Dispose()
@@ -74,7 +82,7 @@ try {
         $badStatusRejected = $false
         try { $null = Invoke-WebRequest "http://127.0.0.1:5109/api/v1/jobs/$($jobs.items[0].id)/reviews" -Method Post -Headers $headers -WebSession $session -ContentType 'application/json' -Body $reviewBody -UseBasicParsing } catch { if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 409) { $badStatusRejected = $true } else { throw } }
         if (!$badStatusRejected) { throw 'Review for a pending job was accepted.' }
-        $product = @{ name = 'Integration product'; kind = 'Service'; description = 'Test'; pricingRule = 'Quote' } | ConvertTo-Json -Compress
+        $product = @{ name = 'Integration product'; kind = 'Service'; description = 'Test'; pricingRule = 'Quote'; priceModel = 'Negotiated' } | ConvertTo-Json -Compress
         $createdProduct = Invoke-RestMethod 'http://127.0.0.1:5109/api/v1/products/' -Method Post -Headers $headers -WebSession $session -ContentType 'application/json' -Body $product
         if ($createdProduct.name -ne 'Integration product') { throw 'Product creation failed.' }
         $productPage = Invoke-RestMethod 'http://127.0.0.1:5109/api/v1/lists/products?page=1&pageSize=1&search=Integration' -Headers $headers -WebSession $session
@@ -121,8 +129,26 @@ try {
             if ($productStatus -ne 404 -or $organizationStatus -ne 404) {
                 throw "Concurrent catalog delete returned product=$productStatus organization=$organizationStatus."
             }
+            Write-Output 'Concurrent catalog delete protected both linked items with HTTP 404.'
             $catalogCommand.Transaction = $null; $catalogCommand.CommandText = 'DELETE FROM Opportunities WHERE Id=@id'
-            [void]$catalogCommand.ExecuteNonQuery()
+            if ($catalogCommand.ExecuteNonQuery() -ne 1) { throw 'Linked opportunity was not preserved.' }
+            # Reverse the commit order. A create waiting on product deletion must fail cleanly.
+            $removed = Invoke-RestMethod 'http://127.0.0.1:5109/api/v1/products/' -Method Post -Headers $headers -WebSession $session -ContentType 'application/json' -Body $product
+            $catalogTx = $catalogConnection.BeginTransaction()
+            $catalogCommand.Transaction = $catalogTx
+            $catalogCommand.CommandText = 'DELETE FROM Products WHERE Id=@product'
+            $catalogCommand.Parameters['@product'].Value = [guid]$removed.id
+            if ($catalogCommand.ExecuteNonQuery() -ne 1) { throw 'Deletion fixture missing.' }
+            $body = @{title='Race after delete';organizationId=$raceOrganization.id;productId=$removed.id;evidence='Test'} | ConvertTo-Json -Compress
+            $content = [System.Net.Http.StringContent]::new($body,[Text.Encoding]::UTF8,'application/json')
+            try {
+                $pendingCreate = $catalogClient.PostAsync('http://127.0.0.1:5109/api/v1/opportunities/', $content)
+                if ($pendingCreate.Wait(500)) { throw 'Opportunity creation did not wait for product deletion.' }
+                $catalogTx.Commit(); $catalogTx = $null
+                if (!$pendingCreate.Wait(15000) -or [int]$pendingCreate.Result.StatusCode -ne 400) { throw 'Opportunity creation did not reject a concurrently deleted product.' }
+                $pendingCreate.Result.Dispose()
+                Write-Output 'Concurrent opportunity creation rejected the deleted product with HTTP 400.'
+            } finally { $content.Dispose() }
         } finally {
             if ($catalogTx) { $catalogTx.Rollback(); $catalogTx.Dispose() }
             if ($catalogClient) { $catalogClient.Dispose() }
@@ -209,17 +235,23 @@ try {
         if (!$evidenceDeleteRejected) { throw 'Contact with permission evidence was deleted.' }
         $deletable = Invoke-RestMethod 'http://127.0.0.1:5109/api/v1/contacts/' -Method Post -Headers $headers -WebSession $session -ContentType 'application/json' -Body $deletionBody
         $null = Invoke-WebRequest "http://127.0.0.1:5109/api/v1/contacts/$($deletable.id)" -Method Delete -Headers $headers -WebSession $session -UseBasicParsing
-        $campaign = @{ name = 'Integration campaign'; product = 'Integration product'; audience = 'Test'; goal = 'Inquiry'; channel = 'Manual'; budget = 100; startsOn = '2026-11-28'; endsOn = '2026-12-01' } | ConvertTo-Json -Compress
+        foreach ($action in @('submit','publish')) {
+            $statusRequest = @{action=$action;expectedUpdatedAt=$createdProduct.updatedAt} | ConvertTo-Json -Compress
+            $createdProduct = Invoke-RestMethod "http://127.0.0.1:5109/api/v1/products/$($createdProduct.id)/status" -Method Post -Headers $headers -WebSession $session -ContentType 'application/json' -Body $statusRequest
+        }
+        $segmentRequest = @{name='Test';description='Synthetic';productId=$createdProduct.id;city='';province='';partyType=''} | ConvertTo-Json -Compress
+        $segment = Invoke-RestMethod 'http://127.0.0.1:5109/api/v1/customer-segments/' -Method Post -Headers $headers -WebSession $session -ContentType 'application/json' -Body $segmentRequest
+        $campaign = @{ name = 'Integration campaign'; product = 'Integration product'; audience = 'Test'; audienceSegmentId = $segment.id; messageContent = 'Test'; deliveryChannel = 'Sms'; purpose = 'fixture'; goal = 'Inquiry'; channel = 'Manual'; budget = 100; startsOn = '2026-11-28'; endsOn = '2026-12-01' } | ConvertTo-Json -Compress
         $createdCampaign = Invoke-RestMethod 'http://127.0.0.1:5109/api/v1/campaigns/' -Method Post -Headers $headers -WebSession $session -ContentType 'application/json' -Body $campaign
         if ($createdCampaign.status -ne 'Draft') { throw 'Campaign must start as Draft.' }
         $campaignUrl = "http://127.0.0.1:5109/api/v1/campaigns/$($createdCampaign.id)"
         $missingVersionRejected = $false
         try { $null = Invoke-WebRequest $campaignUrl -Method Put -Headers $headers -WebSession $session -ContentType 'application/json' -Body $campaign -UseBasicParsing } catch { if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 400) { $missingVersionRejected = $true } else { throw } }
         if (!$missingVersionRejected) { throw 'Campaign edit without revision was accepted.' }
-        $edit = @{ name = 'Integration campaign updated'; product = 'Integration product'; audience = 'Test'; goal = 'Inquiry'; channel = 'Manual'; budget = 100; startsOn = '2026-11-28'; endsOn = '2026-12-01'; revision = $createdCampaign.revision } | ConvertTo-Json -Compress
+        $edit = @{ name = 'Integration campaign updated'; product = 'Integration product'; audience = 'Test'; audienceSegmentId = $segment.id; messageContent = 'Test'; deliveryChannel = 'Sms'; purpose = 'fixture'; goal = 'Inquiry'; channel = 'Manual'; budget = 100; startsOn = '2026-11-28'; endsOn = '2026-12-01'; revision = $createdCampaign.revision } | ConvertTo-Json -Compress
         $updatedCampaign = Invoke-RestMethod $campaignUrl -Method Put -Headers $headers -WebSession $session -ContentType 'application/json' -Body $edit
         if ($updatedCampaign.revision -ne ($createdCampaign.revision + 1)) { throw 'Campaign edit did not advance revision.' }
-        $staleEdit = @{ name = 'Stale overwrite'; product = 'Integration product'; audience = 'Test'; goal = 'Inquiry'; channel = 'Manual'; budget = 100; startsOn = '2026-11-28'; endsOn = '2026-12-01'; revision = $createdCampaign.revision } | ConvertTo-Json -Compress
+        $staleEdit = @{ name = 'Stale overwrite'; product = 'Integration product'; audience = 'Test'; audienceSegmentId = $segment.id; messageContent = 'Test'; deliveryChannel = 'Sms'; purpose = 'fixture'; goal = 'Inquiry'; channel = 'Manual'; budget = 100; startsOn = '2026-11-28'; endsOn = '2026-12-01'; revision = $createdCampaign.revision } | ConvertTo-Json -Compress
         $staleEditRejected = $false
         try { $null = Invoke-WebRequest $campaignUrl -Method Put -Headers $headers -WebSession $session -ContentType 'application/json' -Body $staleEdit -UseBasicParsing } catch { if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 409) { $staleEditRejected = $true } else { throw } }
         $campaignAfterStale = Invoke-RestMethod $campaignUrl -Headers $headers -WebSession $session
@@ -229,7 +261,7 @@ try {
         $missingDeleteRevisionRejected = $false
         try { $null = Invoke-WebRequest $deleteUrl -Method Delete -Headers $headers -WebSession $session -UseBasicParsing } catch { if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 400) { $missingDeleteRevisionRejected = $true } else { throw } }
         if (!$missingDeleteRevisionRejected) { throw 'Campaign delete without revision was accepted.' }
-        $deleteEdit = @{ name = 'Changed before delete'; revision = $deleteFixture.revision } | ConvertTo-Json -Compress
+        $deleteEdit = @{ name = 'Changed before delete'; product = 'Integration product'; audienceSegmentId = $segment.id; revision = $deleteFixture.revision } | ConvertTo-Json -Compress
         $deleteUpdated = Invoke-RestMethod $deleteUrl -Method Put -Headers $headers -WebSession $session -ContentType 'application/json' -Body $deleteEdit
         $staleDeleteRejected = $false
         try { $null = Invoke-WebRequest ($deleteUrl + '?revision=' + $deleteFixture.revision) -Method Delete -Headers $headers -WebSession $session -UseBasicParsing } catch { if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 409) { $staleDeleteRejected = $true } else { throw } }
@@ -252,7 +284,7 @@ try {
         $nextRevision = @{ revision = $reviewed.revision } | ConvertTo-Json -Compress
         $returned = Invoke-RestMethod "http://127.0.0.1:5109/api/v1/campaigns/$($createdCampaign.id)/return-draft" -Method Post -Headers $headers -WebSession $session -ContentType 'application/json' -Body $nextRevision
         if ($returned.status -ne 'Draft') { throw 'Campaign did not return to draft.' }
-        $revisedBody = @{ name = 'Changed after review'; product = 'Integration product'; audience = 'Test'; goal = 'Inquiry'; channel = 'Manual'; budget = 100; startsOn = '2026-11-28'; endsOn = '2026-12-01'; revision = $returned.revision } | ConvertTo-Json -Compress
+        $revisedBody = @{ name = 'Changed after review'; product = 'Integration product'; audience = 'Test'; audienceSegmentId = $segment.id; messageContent = 'Test'; deliveryChannel = 'Sms'; purpose = 'fixture'; goal = 'Inquiry'; channel = 'Manual'; budget = 100; startsOn = '2026-11-28'; endsOn = '2026-12-01'; revision = $returned.revision } | ConvertTo-Json -Compress
         $null = Invoke-RestMethod $campaignUrl -Method Put -Headers $headers -WebSession $session -ContentType 'application/json' -Body $revisedBody
         $history = Invoke-RestMethod ($campaignUrl + '/reviews?page=1&pageSize=1') -Headers $headers -WebSession $session
         if ($history.total -ne 1 -or $history.items[0].snapshot.name -ne $updatedCampaign.name -or $history.items[0].snapshot.draftRevision -ne $updatedCampaign.revision -or $history.items[0].reviewRevision -ne $reviewed.revision) { throw 'Reviewed campaign snapshot did not retain the submitted version.' }
@@ -517,11 +549,18 @@ try {
         if (!$rateLimited) { throw 'Repeated login requests bypassed the limit using spoofed forwarding headers.' }
         if ((Send-LimitedLogin '127.0.0.2' 1) -notmatch '^HTTP/1\.1 401') { throw 'A separate client was affected by another client rate limit.' }
         Write-Output 'Integration checks passed: login, product, organization, contact suppression, campaign review, source, opportunity pipeline, linked task transitions, roles, logout and password change.'
+    } catch {
+        # Never echo HTTP response bodies or headers, including diagnostic exceptions.
+        if ($_.Exception -is [System.Net.WebException]) {
+            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            throw "Integration HTTP request failed at line $($_.InvocationInfo.ScriptLineNumber) (status $code)."
+        }
+        throw
     } finally { Pop-Location }
 } finally {
     if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force }
     if ($testDb -notmatch '^EllamIntegration_[a-f0-9]{32}$') { throw 'Unexpected test database name; refusing cleanup.' }
-    $connection = [System.Data.SqlClient.SqlConnection]::new('Server=localhost;Database=master;Integrated Security=True;TrustServerCertificate=True;Connection Timeout=5')
+    $connection = [System.Data.SqlClient.SqlConnection]::new("Server=$server;Database=master;Integrated Security=True;TrustServerCertificate=True;Connection Timeout=5")
     try { $connection.Open(); $command = $connection.CreateCommand(); $command.CommandText = "IF DB_ID(N'$testDb') IS NOT NULL BEGIN ALTER DATABASE [$testDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$testDb]; END"; $command.CommandTimeout = 30; [void]$command.ExecuteNonQuery() } finally { $connection.Dispose() }
     foreach ($path in @($logPath, $errPath)) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
     foreach ($name in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') }

@@ -1,5 +1,5 @@
 ﻿import { notFound, redirect } from "next/navigation";
-import { DataPage } from "@/components/data-page";
+import { WorkspaceView } from "@/components/workspace-view";
 import { findPage, navigation } from "@/config/navigation";
 import { CampaignPage } from "@/components/campaign-page";
 import { CatalogPage } from "@/components/catalog-page";
@@ -21,9 +21,7 @@ import { KnowledgePage } from "@/components/knowledge-page";
 import { AiSettingsPage } from "@/components/ai-settings-page";
 import { BusinessCategoriesPage } from "@/components/business-categories-page";
 import { SourceAdvertisementsPage } from "@/components/source-advertisements-page";
-import { AdvertisementReviewsPage } from "@/components/advertisement-reviews-page";
 import { CustomerSegmentsPage } from "@/components/customer-segments-page";
-import { MarketResearchPage } from "@/components/market-research-page";
 import { ChannelsReport } from "@/components/channels-report";
 import { OperationalSettingsPage } from "@/components/operational-settings-page";
 import { CommunicationsPage } from "@/components/communications-page";
@@ -33,23 +31,20 @@ export function generateStaticParams() {
   );
 }
 export default async function SectionPage({
-  params,
+  params, searchParams,
 }: {
+  searchParams: Promise<{ review?: string }>;
   params: Promise<{ section: string; page: string }>;
 }) {
   const { section, page } = await params;
   if (section === "discovery" && page === "sources")
     redirect("/contacts/sources");
-  if (section === "discovery" && page === "plans")
-    redirect("/contacts/sources");
-  if (section === "discovery" && page === "runs")
-    redirect("/operations/runs");
+  if (section === "contacts" && page === "advertisement-reviews")
+    redirect("/contacts/advertisements?review=pending");
   const result = findPage(section, page);
   if (!result) notFound();
-  if (section === "contacts" && page === "advertisement-reviews")
-    return <AdvertisementReviewsPage />;
   if (section === "contacts" && page === "advertisements")
-    return <SourceAdvertisementsPage />;
+    return <SourceAdvertisementsPage initialPending={(await searchParams).review === "pending"} />;
   if (section === "contacts" && page === "business-categories")
     return <BusinessCategoriesPage />;
   if (section === "products" && page === "knowledge") return <KnowledgePage />;
@@ -79,23 +74,16 @@ export default async function SectionPage({
     return <ContactQualityPage />;
   if (section === "discovery" && page === "segments")
     return <CustomerSegmentsPage />;
-  if (section === "discovery" && page === "research")
-    return <MarketResearchPage />;
   if (section === "contacts" && page === "permissions")
     return <ContactPermissionsPage />;
   if (section === "settings" && page === "users") return <UsersPage />;
   if (section === "contacts" && page === "sources") return <SourcesPage />;
-  if (section === "operations" && page === "runs") return <JobsPage />;
   if (section === "operations" && page === "errors")
-    return <JobsPage errorsOnly />;
+    return <JobsPage />;
   if (section === "operations" && page === "approvals")
     return <ApprovalsPage />;
   if (section === "operations" && page === "audit") return <AuditPage />;
-  return (
-    <DataPage
-      key={`${section}/${page}`}
-      group={result.group}
-      page={result.item}
-    />
-  );
+  if (section === "operations" && page === "agents") return <WorkspaceView />;
+  if (section === "sales" && ["quotes", "deals", "handoffs"].includes(page)) return <OpportunitiesPage mode={page} />;
+  notFound();
 }

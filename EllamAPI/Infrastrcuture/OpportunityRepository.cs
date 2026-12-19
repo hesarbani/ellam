@@ -12,7 +12,8 @@ public sealed class OpportunityRepository(EllamDbContext db) : IOpportunityRepos
     {
         try { await db.SaveChangesAsync(ct); return true; }
         catch (DbUpdateConcurrencyException) { return false; }
-        catch (DbUpdateException ex) when (ex.InnerException is Microsoft.Data.SqlClient.SqlException sql && sql.Number == 547) { return false; }
+        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 547 or 1205) { return false; }
+        catch (DbUpdateException ex) when (ex.GetBaseException() is Microsoft.Data.SqlClient.SqlException { Number: 547 or 1205 }) { return false; }
     }
     public async Task<bool> Delete(Opportunity item, CancellationToken ct) { db.Opportunities.Remove(item); return await Save(ct); }
 }

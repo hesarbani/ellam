@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import http.client
+from .retry_after import retry_seconds
 import gzip
 import io
 import ipaddress
@@ -114,6 +115,10 @@ def _get(hostname: str, path: str, *, max_bytes: int = MAX_BYTES, bearer_token: 
             headers["Authorization"] = "Bearer " + bearer_token
         connection.request("GET", path, headers=headers)
         response = connection.getresponse()
+        if response.status in (429, 503):
+            error = PolicyError(f"Source did not return a usable page ({response.status})")
+            error.retry_seconds = retry_seconds(response.getheader("Retry-After"))
+            raise error
         body = response.read(max_bytes + 1)
         if len(body) > max_bytes:
             raise PolicyError("Response exceeds the size limit")
